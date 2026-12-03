@@ -144,3 +144,48 @@ the password can be changed.
 ```bash
 $ curl -u opencode:a-long-secret http://127.0.0.1:4096/api/info
 ```
+
+### OpenAI-compatible API
+
+`serve` can expose an opt-in Chat Completions adapter for clients that use the
+OpenAI API format. It is disabled unless you pass `--openai-compatible`.
+
+```bash
+$ OPENCODE_PASSWORD="a-long-secret" opencode serve --port 4096 --openai-compatible
+```
+
+List the models available to the server's current location, then use an exact
+`provider/model` ID in a chat request.
+
+```bash
+$ curl http://127.0.0.1:4096/v1/models \
+  -H "Authorization: Bearer a-long-secret"
+$ curl http://127.0.0.1:4096/v1/chat/completions \
+  -H "Authorization: Bearer a-long-secret" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/gpt-5.4",
+    "messages": [
+      {"role": "system", "content": "Answer concisely."},
+      {"role": "user", "content": "What is OpenCode?"}
+    ]
+  }'
+```
+
+The adapter supports text messages with `system`, `developer`, `user`, and
+`assistant` roles, plus `stream: true` Server-Sent Events. It rejects unsupported
+fields, multimodal content, tool definitions, and sampling options rather than
+silently ignoring them. This is not a proxy to an upstream OpenAI endpoint.
+
+Each request creates a durable OpenCode session and includes the supplied
+conversation context. Sessions remain in normal history; later requests do not
+resume them automatically. Execution uses the server's configured agents, tools,
+and permission rules. The adapter does not auto-approve permissions, and requests
+have a two-minute execution timeout.
+
+Bearer authentication uses the configured server password. When the server has
+no password, the adapter follows the server's unauthenticated mode. Keep the
+listener on loopback unless a trusted access-control layer protects remote access.
+The adapter can run tools and change files with the permissions available to the
+server, so enabling it exposes those capabilities to API clients. Existing CORS
+configuration continues to apply.

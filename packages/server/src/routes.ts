@@ -57,6 +57,7 @@ import { layer } from "./location"
 import { formLocationLayer } from "./middleware/form-location"
 import { sessionLocationLayer } from "./middleware/session-location"
 import { ServerInfo } from "./server-info"
+import { routes as openaiRoutes } from "./openai"
 import type { ServerOptions } from "./options"
 
 const applicationServiceNodes = [
@@ -219,9 +220,11 @@ function makeRoutes<AuthError, AuthServices>(
         HttpRouter.provideRequest(requestServices),
         Layer.merge(defectResponseLayer),
         Layer.provideMerge(services),
+      )
+      const openai = openaiRoutes(options).pipe(HttpRouter.provideRequest(Layer.merge(services, auth)))
+      return Layer.merge(Layer.merge(api, openai), V1Migration.layer.pipe(Layer.provide(services))).pipe(
         Layer.provideMerge(HttpRouter.layer),
       )
-      return Layer.merge(api, V1Migration.layer.pipe(Layer.provide(services)))
     }),
   )
 }

@@ -26,6 +26,7 @@ export type Options = {
   readonly mode: Mode
   readonly hostname?: string
   readonly port?: number
+  readonly openaiCompatible?: boolean
   readonly cors?: readonly string[]
 }
 
@@ -107,6 +108,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           },
           hostname,
           port,
+          openaiCompatible: options.openaiCompatible,
           cors: options.cors ?? config.cors,
           password,
           pty: { handoff },
