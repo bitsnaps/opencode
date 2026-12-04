@@ -50,6 +50,7 @@ interface Input {
   readonly assistantMessageID: SessionMessage.ID
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
+  readonly providerExecutedTools?: boolean
   readonly prepared: Omit<SessionModelRequest.Prepared, "event">
   /** Set when this attempt runs because an earlier one in the step scheduled a retry. */
   readonly retryAttempt?: number
@@ -139,20 +140,24 @@ export const make = Effect.gen(function* () {
           if (publisher.record().providerFailed) return
           // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
           if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
-          yield* publisher.publish(event)
+          const output =
+            event.type === "tool-call" && input.providerExecutedTools
+              ? { ...event, providerExecuted: true }
+              : event
+          yield* publisher.publish(output)
           if (firstOutputAt === undefined && publisher.record().outputStarted)
             firstOutputAt = yield* Clock.currentTimeMillis
-          if (event.type !== "tool-call" || event.providerExecuted) return
+          if (output.type !== "tool-call" || output.providerExecuted) return
           const cancel = makeCancel()
           toolRuns.push({
-            call: event,
+            call: output,
             cancel,
             fiber: yield* Effect.uninterruptibleMask((restore) =>
-              restore(executeTool(event, cancel)).pipe(
+              restore(executeTool(output, cancel)).pipe(
                 Effect.flatMap(toolOutput.truncate),
-                Effect.flatMap((outcome) => publisher.toolExecution(event.id, event.name, outcome)),
+                Effect.flatMap((outcome) => publisher.toolExecution(output.id, output.name, outcome)),
                 Effect.catchTag("Tool.Error", (error) =>
-                  publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
+                  publisher.failTool(output.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
                 ),
               ),
             ).pipe(Effect.forkScoped),

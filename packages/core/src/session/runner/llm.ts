@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { Message } from "@opencode/ai/effect"
+import { JsonSchema, Message, ToolDefinition } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer, Schema } from "effect"
 import { Database } from "../../database/database.js"
@@ -48,6 +48,22 @@ const OpenAIRequestMetadata = Schema.Struct({
   stop: Schema.optional(Schema.Array(Schema.String)),
   textVerbosity: Schema.optional(Schema.String),
   serviceTier: Schema.optional(Schema.String),
+  tools: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        description: Schema.String,
+        inputSchema: JsonSchema,
+      }),
+    ),
+  ),
+  toolChoice: Schema.optional(
+    Schema.Struct({
+      type: Schema.Literals(["auto", "none", "required", "tool"]),
+      name: Schema.optional(Schema.String),
+      disableParallelToolUse: Schema.optional(Schema.Boolean),
+    }),
+  ),
 })
 
 type DrainInput = Parameters<Interface["drain"]>[0]
@@ -271,31 +287,35 @@ const layer = Layer.effect(
         }
         yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
-        const transcript = SessionModelRequest.baseTranscript({
-          agent: loaded.agent.info,
-          model: loaded.model,
-          tools: loaded.tools,
-          initial: loaded.initial,
-          messages: loaded.messages,
-        })
         const requestMetadata = loaded.messages.findLast(
           (message) => message.type === "user" && message.metadata?.openaiCompatible !== undefined,
         )?.metadata?.openaiCompatible
         const requestOptions = Schema.decodeUnknownOption(OpenAIRequestMetadata)(requestMetadata)
         const openai = requestOptions._tag === "Some" ? requestOptions.value : undefined
         const maxTokens = openai?.maxTokens
+        const tools =
+          openai?.tools === undefined
+            ? loaded.tools
+            : { ...loaded.tools, definitions: openai.tools.map(ToolDefinition.make) }
+        const transcript = SessionModelRequest.baseTranscript({
+          agent: loaded.agent.info,
+          model: loaded.model,
+          tools,
+          initial: loaded.initial,
+          messages: loaded.messages,
+        })
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
             agent: loaded.agent.id,
             model: loaded.model,
-            tools: loaded.tools,
+            tools,
             system: transcript.system,
             messages: stepLimitReached
               ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
               : transcript.messages,
             // Keep tool definitions on the final Step to preserve the provider's cached prefix.
-            toolChoice: stepLimitReached ? "none" : undefined,
+            toolChoice: stepLimitReached ? "none" : openai?.toolChoice,
             webSocket: "session",
             inputTokens: estimate,
             maxTokens,
@@ -332,6 +352,7 @@ const layer = Layer.effect(
           assistantMessageID,
           agent: loaded.agent.id,
           model: loaded.model,
+          providerExecutedTools: openai?.tools !== undefined,
           prepared: {
             ...prepared,
             // A tool call can arrive during a reload; its permission check reads the session's agent.

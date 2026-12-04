@@ -17,8 +17,22 @@ const ChatRequest = Schema.Struct({
   model: Schema.String,
   messages: Schema.Array(
     Schema.Struct({
-      role: Schema.Literals(["system", "developer", "user", "assistant"]),
-      content: Schema.String,
+      role: Schema.Literals(["system", "developer", "user", "assistant", "tool"]),
+      content: Schema.optional(Schema.NullOr(Schema.String)),
+      name: Schema.optional(Schema.String),
+      tool_call_id: Schema.optional(Schema.String),
+      tool_calls: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            type: Schema.Literal("function"),
+            function: Schema.Struct({
+              name: Schema.String,
+              arguments: Schema.String,
+            }),
+          }),
+        ),
+      ),
     }),
   ),
   stream: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -47,9 +61,37 @@ const ChatRequest = Schema.Struct({
   ),
   verbosity: Schema.optional(Schema.NullOr(Schema.Literals(["low", "medium", "high"]))),
   service_tier: Schema.optional(Schema.NullOr(Schema.String)),
+  tools: Schema.optional(
+    Schema.NullOr(
+      Schema.Array(
+        Schema.Struct({
+          type: Schema.Literal("function"),
+          function: Schema.Struct({
+            name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64), Schema.isPattern(/^[\w-]+$/u)),
+            description: Schema.optional(Schema.NullOr(Schema.String)),
+            parameters: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+            strict: Schema.optional(Schema.NullOr(Schema.Boolean)),
+          }),
+        }),
+      ).check(Schema.isMaxLength(128)),
+    ),
+  ),
+  tool_choice: Schema.optional(
+    Schema.NullOr(
+      Schema.Union([
+        Schema.Literals(["none", "auto", "required"]),
+        Schema.Struct({
+          type: Schema.Literal("function"),
+          function: Schema.Struct({ name: Schema.String }),
+        }),
+      ]),
+    ),
+  ),
+  parallel_tool_calls: Schema.optional(Schema.NullOr(Schema.Boolean)),
 })
 
 type ChatRequest = typeof ChatRequest.Type
+type FunctionCall = { readonly id: string; readonly name: string; readonly arguments: string }
 type TerminalEvent =
   | typeof SessionEvent.Execution.Succeeded.Type
   | typeof SessionEvent.Execution.Failed.Type
@@ -57,6 +99,8 @@ type TerminalEvent =
 const terminalEvents = [
   SessionEvent.Text.Delta,
   SessionEvent.Step.Ended,
+  SessionEvent.Tool.Input.Started,
+  SessionEvent.Tool.Called,
   SessionEvent.Execution.Succeeded,
   SessionEvent.Execution.Failed,
   SessionEvent.Execution.Interrupted,
@@ -65,6 +109,8 @@ const terminalEvents = [
 type ObservedEvent =
   | typeof SessionEvent.Text.Delta.Type
   | typeof SessionEvent.Step.Ended.Type
+  | typeof SessionEvent.Tool.Input.Started.Type
+  | typeof SessionEvent.Tool.Called.Type
   | typeof SessionEvent.Execution.Succeeded.Type
   | typeof SessionEvent.Execution.Failed.Type
   | typeof SessionEvent.Execution.Interrupted.Type
@@ -128,9 +174,33 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           )
         if (body.messages.length === 0)
           return yield* failureResponse(400, 'The "messages" field must contain at least one message.')
-        const user = body.messages.at(-1)
-        if (!user || user.role !== "user")
-          return yield* failureResponse(400, "The final message must have the user role.")
+        const latest = body.messages.at(-1)
+        if (!latest || (latest.role !== "user" && latest.role !== "tool"))
+          return yield* failureResponse(400, "The final message must have the user or tool role.")
+        if (
+          body.messages.some(
+            (message) =>
+              (message.role === "user" || message.role === "system" || message.role === "developer") &&
+              message.content == null,
+          )
+        )
+          return yield* failureResponse(400, "User, system, and developer messages must include text content.")
+        if (body.messages.some((message) => message.role === "tool" && !message.tool_call_id))
+          return yield* failureResponse(400, 'Tool messages must include "tool_call_id".')
+        if (
+          body.messages.some(
+            (message) =>
+            (message.role !== "assistant" && message.tool_calls !== undefined) ||
+            (message.role !== "tool" && message.tool_call_id !== undefined),
+          )
+        )
+          return yield* failureResponse(
+            400,
+            '"tool_calls" is valid only on assistant messages and "tool_call_id" only on tool messages.',
+          )
+        if (body.messages.some((message) => message.role === "assistant" && message.content == null && !message.tool_calls))
+          return yield* failureResponse(400, "Assistant messages must include text content or tool calls.")
+        const requestedTool = body.tool_choice
         const ref = { id: selected.id, providerID: selected.providerID }
         const session = yield* sessions.create({ location, model: ref })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
@@ -143,12 +213,26 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               .join("\n\n")}`,
           })
         }
-        const history = body.messages
-          .slice(0, -1)
-          .filter((message) => message.role === "user" || message.role === "assistant")
-        const prompt = history.length
-          ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(history)}\n\nRespond to the latest user message:\n${user.content}`
-          : user.content
+        const conversation = body.messages.filter((message) => message.role !== "system" && message.role !== "developer")
+        const prompt = conversation.length > 1
+          ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(conversation.slice(0, -1))}\n\nRespond to the latest message:\n${JSON.stringify(latest)}`
+          : latest.content ?? ""
+        const requestedChoice =
+          requestedTool == null
+            ? undefined
+            : typeof requestedTool === "string"
+              ? { type: requestedTool as "none" | "auto" | "required" }
+              : { type: "tool" as const, name: requestedTool.function.name }
+        const toolChoice =
+          requestedChoice || (body.parallel_tool_calls === false && (body.tools?.length ?? 0) > 0)
+            ? {
+                ...(requestedChoice ?? { type: "auto" as const }),
+                ...(body.parallel_tool_calls === false && body.tools && body.tools.length > 0
+                  ? { disableParallelToolUse: true }
+                  : {}),
+              }
+            : undefined
+        const toolNames = new Set(body.tools?.map((tool) => tool.function.name) ?? [])
         const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
         yield* sessions
           .prompt({
@@ -166,6 +250,12 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
                 stop: body.stop == null ? undefined : Array.isArray(body.stop) ? body.stop : [body.stop],
                 textVerbosity: body.verbosity ?? undefined,
                 serviceTier: body.service_tier ?? undefined,
+                tools: (body.tools ?? []).map((tool) => ({
+                  name: tool.function.name,
+                  description: tool.function.description ?? "",
+                  inputSchema: tool.function.parameters ?? { type: "object", properties: {} },
+                })),
+                toolChoice,
               },
             },
           })
@@ -187,10 +277,13 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             completed,
             finish,
             tokens,
+            calls: yield* Ref.make<Array<FunctionCall>>([]),
+            toolNames,
+            callNames: yield* Ref.make<ReadonlyMap<string, string>>(new Map()),
             context,
           })
         }
-        const result = yield* collect(pull, session.id).pipe(
+        const result = yield* collect(pull, session.id, toolNames).pipe(
           Effect.provideContext(locationContext),
           Effect.onInterrupt(() =>
             sessions.interrupt(session.id).pipe(Effect.provideContext(locationContext), Effect.asVoid),
@@ -214,8 +307,20 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           choices: [
             {
               index: 0,
-              message: { role: "assistant", content: result.value.text },
-              finish_reason: finishReason(result.value.finish),
+              message: {
+                role: "assistant",
+                content: result.value.text || (result.value.calls.length > 0 ? null : ""),
+                ...(result.value.calls.length > 0
+                  ? {
+                      tool_calls: result.value.calls.map((call) => ({
+                        id: call.id,
+                        type: "function",
+                        function: { name: call.name, arguments: call.arguments },
+                      })),
+                    }
+                  : {}),
+              },
+              finish_reason: result.value.calls.length > 0 ? "tool_calls" : finishReason(result.value.finish),
             },
           ],
           ...(usage ? { usage } : {}),
@@ -239,7 +344,14 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
     for (const [index, item] of record.messages.entries()) {
       const message = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown))(item)
       if (message._tag === "None") continue
-      const key = Object.keys(message.value).find((field) => !["role", "content"].includes(field))
+      const allowed = {
+        assistant: ["role", "content", "name", "tool_calls"],
+        developer: ["role", "content", "name"],
+        system: ["role", "content", "name"],
+        tool: ["role", "content", "name", "tool_call_id"],
+        user: ["role", "content", "name"],
+      }[String(message.value.role)]
+      const key = Object.keys(message.value).find((field) => !allowed?.includes(field))
       if (key) return yield* requestError(`Unsupported message field "${key}" at messages[${index}].`)
     }
     const body = yield* Schema.decodeUnknownEffect(ChatRequest)(record).pipe(
@@ -249,6 +361,19 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
       return yield* requestError('Specify only one of "max_tokens" or "max_completion_tokens".')
     if (body.n != null && body.n !== 1)
       return yield* requestError('Only one completion choice is supported; specify "n": 1.')
+    if (body.tools?.some((tool) => tool.function.strict === true))
+      return yield* requestError('Strict function schemas are not supported; omit "strict" or set it to false.')
+    if (body.tools && new Set(body.tools.map((tool) => tool.function.name)).size !== body.tools.length)
+      return yield* requestError("Function tool names must be unique.")
+    const requestedTool = body.tool_choice
+    if (
+      typeof requestedTool === "object" &&
+      requestedTool !== null &&
+      (!body.tools || !body.tools.some((tool) => tool.function.name === requestedTool.function.name))
+    )
+      return yield* requestError('The selected "tool_choice" must name a tool in "tools".')
+    if (body.tool_choice === "required" && !body.tools?.length)
+      return yield* requestError('The "required" tool choice requires at least one function in "tools".')
     return body
   })
 }
@@ -272,6 +397,9 @@ function streamResponse<R>(input: {
   completed: Ref.Ref<boolean>
   finish: Ref.Ref<string | undefined>
   tokens: Ref.Ref<TokenUsage.Info>
+  calls: Ref.Ref<Array<FunctionCall>>
+  toolNames: ReadonlySet<string>
+  callNames: Ref.Ref<ReadonlyMap<string, string>>
   context: Context.Context<R>
 }) {
   const encode = (delta: unknown, reason: string | null, usage?: ReturnType<typeof openAIUsage>) =>
@@ -283,7 +411,7 @@ function streamResponse<R>(input: {
       choices: [{ index: 0, delta, finish_reason: reason }],
       ...(usage ? { usage } : {}),
     })}\n\n`
-  const events =   Stream.fromPull(Effect.succeed(input.pull)).pipe(
+  const events = Stream.fromPull(Effect.succeed(input.pull)).pipe(
     Stream.filter((event) => event.data.sessionID === input.sessionID),
     Stream.takeUntil(isTerminal),
     Stream.mapEffect((event) =>
@@ -294,10 +422,43 @@ function streamResponse<R>(input: {
           yield* Ref.update(input.tokens, (tokens) => addUsage(tokens, event.data.tokens))
           return ""
         }
+        if (event.type === SessionEvent.Tool.Input.Started.type) {
+          const names = yield* Ref.get(input.callNames)
+          yield* Ref.set(input.callNames, new Map(names).set(event.data.id, event.data.name))
+          return ""
+        }
+        if (event.type === SessionEvent.Tool.Called.type) {
+          const name = (yield* Ref.get(input.callNames)).get(event.data.id)
+          if (!event.data.executed || !name || !input.toolNames.has(name)) return ""
+          const call = {
+            id: event.data.id,
+            name,
+            arguments: JSON.stringify(event.data.input),
+          }
+          const calls = yield* Ref.get(input.calls)
+          yield* Ref.set(input.calls, [...calls, call])
+          return encode(
+            {
+              tool_calls: [
+                {
+                  index: calls.length,
+                  id: call.id,
+                  type: "function",
+                  function: { name: call.name, arguments: call.arguments },
+                },
+              ],
+            },
+            null,
+          )
+        }
         if (event.type === SessionEvent.Execution.Succeeded.type) {
           yield* Ref.set(input.completed, true)
           return (
-            encode({}, finishReason(yield* Ref.get(input.finish)), openAIUsage(yield* Ref.get(input.tokens))) +
+            encode(
+              {},
+              (yield* Ref.get(input.calls)).length > 0 ? "tool_calls" : finishReason(yield* Ref.get(input.finish)),
+              openAIUsage(yield* Ref.get(input.tokens)),
+            ) +
             "data: [DONE]\n\n"
           )
         }
@@ -345,7 +506,7 @@ function streamResponse<R>(input: {
   })
 }
 
-function collect(pull: EventPull, sessionID: Session.ID) {
+function collect(pull: EventPull, sessionID: Session.ID, toolNames: ReadonlySet<string>) {
   return Stream.runFold(
     Stream.fromPull(Effect.succeed(pull)).pipe(
       Stream.filter((event) => event.data.sessionID === sessionID),
@@ -356,13 +517,37 @@ function collect(pull: EventPull, sessionID: Session.ID) {
       finish: undefined as string | undefined,
       terminal: undefined as TerminalEvent | undefined,
       tokens: emptyUsage(),
+      calls: [] as Array<FunctionCall>,
+      callNames: new Map<string, string>(),
     }),
-    (state, event) => ({
-      text: event.type === SessionEvent.Text.Delta.type ? state.text + event.data.delta : state.text,
-      finish: event.type === SessionEvent.Step.Ended.type ? event.data.finish : state.finish,
-      terminal: isTerminal(event) ? event : state.terminal,
-      tokens: event.type === SessionEvent.Step.Ended.type ? addUsage(state.tokens, event.data.tokens) : state.tokens,
-    }),
+    (state, event) => {
+      const name =
+        event.type === SessionEvent.Tool.Called.type ? state.callNames.get(event.data.id) : undefined
+      return {
+        text: event.type === SessionEvent.Text.Delta.type ? state.text + event.data.delta : state.text,
+        finish: event.type === SessionEvent.Step.Ended.type ? event.data.finish : state.finish,
+        terminal: isTerminal(event) ? event : state.terminal,
+        tokens: event.type === SessionEvent.Step.Ended.type ? addUsage(state.tokens, event.data.tokens) : state.tokens,
+        callNames:
+          event.type === SessionEvent.Tool.Input.Started.type
+            ? new Map(state.callNames).set(event.data.id, event.data.name)
+            : state.callNames,
+        calls:
+          event.type === SessionEvent.Tool.Called.type &&
+          event.data.executed &&
+          name &&
+          toolNames.has(name)
+            ? [
+                ...state.calls,
+                {
+                  id: event.data.id,
+                  name,
+                  arguments: JSON.stringify(event.data.input),
+                },
+              ]
+            : state.calls,
+      }
+    },
   )
 }
 

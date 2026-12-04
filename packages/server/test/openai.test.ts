@@ -176,6 +176,7 @@ it.live("returns a non-streaming completion from a fresh OpenCode session", () =
         expect.objectContaining({ role: "user", content: expect.stringContaining("Latest question") }),
       ]),
     })
+    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
   }),
   15_000,
 )
@@ -201,6 +202,117 @@ it.live("streams completion chunks through the session event stream", () =>
   }),
 )
 
+it.live("returns OpenAI function calls and accepts tool-result history", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "lookup",
+          description: "Look up a city",
+          parameters: {
+            type: "object",
+            properties: { city: { type: "string" } },
+            required: ["city"],
+          },
+        },
+      },
+    ]
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Weather in Paris?" }],
+      tools,
+      tool_choice: { type: "function", function: { name: "lookup" } },
+    })
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_fixture",
+                type: "function",
+                function: { name: "lookup", arguments: '{"city":"Paris"}' },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    })
+    expect(fixture.requests.at(-1)).toMatchObject({
+      tools: [
+        {
+          type: "function",
+          function: { name: "lookup", description: "Look up a city" },
+        },
+      ],
+      tool_choice: { type: "function", function: { name: "lookup" } },
+    })
+
+    const strict = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Weather in Paris?" }],
+      tools: [{ type: "function", function: { name: "lookup", strict: true } }],
+    })
+    expect(strict.status).toBe(400)
+
+    const duplicate = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Weather in Paris?" }],
+      tools: [
+        { type: "function", function: { name: "lookup" } },
+        { type: "function", function: { name: "lookup" } },
+      ],
+    })
+    expect(duplicate.status).toBe(400)
+
+    const followup = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [
+        { role: "user", content: "Weather in Paris?" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_fixture",
+              type: "function",
+              function: { name: "lookup", arguments: '{"city":"Paris"}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_fixture", content: "Sunny, 20°C" },
+      ],
+      tools,
+    })
+    expect(followup.status).toBe(200)
+  }),
+  15_000,
+)
+
+it.live("streams OpenAI function calls as tool-call deltas", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Weather in Paris?" }],
+      tools: [{ type: "function", function: { name: "lookup" } }],
+      stream: true,
+    })
+    expect(response.status).toBe(200)
+    const body = yield* Effect.promise(() => response.text())
+    expect(body).toContain('"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{\\"city\\":\\"Paris\\"}"}}]}')
+    expect(body).toContain('"finish_reason":"tool_calls"')
+    expect(body).toEndWith("data: [DONE]\n\n")
+  }),
+  15_000,
+)
+
 const completionFixture = Effect.gen(function* () {
   const tmp = yield* tmpdirScoped("opencode-openai-api-")
   const requests: unknown[] = []
@@ -222,7 +334,52 @@ const completionFixture = Effect.gen(function* () {
     },
     fetch: async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init)
-      requests.push(await request.clone().json())
+      const requestBody = await request.clone().json()
+      requests.push(requestBody)
+      const hasTools =
+        typeof requestBody === "object" &&
+        requestBody !== null &&
+        "tools" in requestBody &&
+        Array.isArray(requestBody.tools) &&
+        requestBody.tools.length > 0
+      if (hasTools) {
+        return new Response(
+          [
+            `data: ${JSON.stringify({
+              id: "fixture",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "chat",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_fixture",
+                        type: "function",
+                        function: { name: "lookup", arguments: '{"city":"Paris"}' },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: "fixture",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "chat",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+            })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join(""),
+          { headers: { "content-type": "text/event-stream" } },
+        )
+      }
       return new Response(
         [
           `data: ${JSON.stringify({
