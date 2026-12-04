@@ -43,27 +43,61 @@ it.live("uses bearer server auth and lists available models", () =>
   }),
 )
 
-it.live("rejects unsupported Chat Completions fields without executing a session", () =>
+it.live("ignores future Chat Completions fields by default", () =>
   Effect.gen(function* () {
-    const handler = yield* ServerFetch.make({ ...options, password: "secret", openaiCompatible: true })
-    const response = yield* Effect.promise(() =>
-      handler(
-        new Request("http://opencode.local/v1/chat/completions", {
-          method: "POST",
-          headers: { authorization: "Bearer secret", "content-type": "application/json" },
-          body: JSON.stringify({
-            model: "provider/model",
-            messages: [{ role: "user", content: "hello" }],
-            unsupported_option: true,
-          }),
-        }),
-      ),
-    )
-    expect(response.status).toBe(400)
-    expect(yield* Effect.promise(() => response.json())).toEqual({
-      error: { message: 'Unsupported request field: "unsupported_option".', type: "invalid_request_error" },
+    const fixture = yield* completionFixture
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      unsupported_option: true,
+      store: false,
+      metadata: { task: "compat-test" },
+      safety_identifier: "ignored-user",
+      prompt_cache_key: "cache-key",
+      response_format: { type: "json_object" },
     })
+    expect(response.status).toBe(200)
+    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
+    expect(fixture.requests.at(-1)).toMatchObject({ response_format: { type: "json_object" } })
+
+    const emptyTools = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "hello" }],
+      tools: [],
+    })
+    expect(emptyTools.status).toBe(200)
+    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
   }),
+  15_000,
+)
+
+it.live("emits a dedicated trailing usage chunk when requested", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      stream: true,
+      stream_options: { include_usage: true, include_obfuscation: true },
+    })
+    expect(response.status).toBe(200)
+    const body = yield* Effect.promise(() => response.text())
+    const chunks = body
+      .split("\n\n")
+      .filter((frame) => frame.startsWith("data: {"))
+      .map((frame) => JSON.parse(frame.slice(6)))
+    expect(chunks.slice(0, -1).every((chunk) => chunk.usage === null)).toBe(true)
+    expect(chunks.at(-1)).toMatchObject({
+      choices: [],
+      usage: {
+        prompt_tokens: 2,
+        completion_tokens: 1,
+        total_tokens: 3,
+      },
+    })
+    expect(body.indexOf('"choices":[]')).toBeLessThan(body.indexOf("data: [DONE]"))
+  }),
+  15_000,
 )
 
 it.live("validates and applies supported Chat Completions generation parameters", () =>
@@ -141,6 +175,9 @@ it.live("validates and applies supported Chat Completions generation parameters"
       n: 2,
     })
     expect(multiple.status).toBe(400)
+    expect(yield* Effect.promise(() => multiple.json())).toMatchObject({
+      error: { type: "invalid_request_error", param: null, code: "invalid_value" },
+    })
   }),
   15_000,
 )
@@ -195,7 +232,7 @@ it.live("streams completion chunks through the session event stream", () =>
     expect(body).toContain('"delta":{"role":"assistant"}')
     expect(body).toContain('"delta":{"content":"Hello"}')
     expect(body).toContain('"finish_reason":"stop"')
-    expect(body).toContain('"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}')
+    expect(body).not.toContain('"usage":{"prompt_tokens":2')
     expect(body.match(/data: \[DONE\]/g)).toHaveLength(1)
     expect(body).toEndWith("data: [DONE]\n\n")
     expect(body.indexOf('"delta":{"role":"assistant"}')).toBeLessThan(body.indexOf('"delta":{"content":"Hello"}'))
@@ -254,12 +291,28 @@ it.live("returns OpenAI function calls and accepts tool-result history", () =>
       tool_choice: { type: "function", function: { name: "lookup" } },
     })
 
+    const legacy = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Weather in Paris?" }],
+      functions: [{ name: "lookup" }],
+      function_call: { name: "lookup" },
+    })
+    expect(legacy.status).toBe(200)
+    expect(yield* Effect.promise(() => legacy.json())).toMatchObject({
+      choices: [
+        {
+          message: { function_call: { name: "lookup", arguments: '{"city":"Paris"}' } },
+          finish_reason: "function_call",
+        },
+      ],
+    })
+
     const strict = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "Weather in Paris?" }],
       tools: [{ type: "function", function: { name: "lookup", strict: true } }],
     })
-    expect(strict.status).toBe(400)
+    expect(strict.status).toBe(200)
 
     const duplicate = yield* fixture.request({
       model: "fixture/chat",
@@ -303,11 +356,13 @@ it.live("streams OpenAI function calls as tool-call deltas", () =>
       messages: [{ role: "user", content: "Weather in Paris?" }],
       tools: [{ type: "function", function: { name: "lookup" } }],
       stream: true,
+      stream_options: { include_usage: true },
     })
     expect(response.status).toBe(200)
     const body = yield* Effect.promise(() => response.text())
     expect(body).toContain('"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{\\"city\\":\\"Paris\\"}"}}]}')
     expect(body).toContain('"finish_reason":"tool_calls"')
+    expect(body).toContain('"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5')
     expect(body).toEndWith("data: [DONE]\n\n")
   }),
   15_000,

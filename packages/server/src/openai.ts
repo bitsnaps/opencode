@@ -13,14 +13,30 @@ import { requestRef } from "./location"
 import { authorizedBearerRequest } from "./middleware/authorization"
 import type { ServerOptions } from "./options"
 
+const TextContent = Schema.Union([
+  Schema.String,
+  Schema.Array(Schema.Struct({ type: Schema.Literal("text"), text: Schema.String })),
+])
+
+const FunctionDefinition = Schema.Struct({
+  name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64), Schema.isPattern(/^[\w-]+$/u)),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  parameters: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  strict: Schema.optional(Schema.NullOr(Schema.Boolean)),
+})
+
 const ChatRequest = Schema.Struct({
   model: Schema.String,
   messages: Schema.Array(
     Schema.Struct({
-      role: Schema.Literals(["system", "developer", "user", "assistant", "tool"]),
-      content: Schema.optional(Schema.NullOr(Schema.String)),
+      role: Schema.Literals(["system", "developer", "user", "assistant", "tool", "function"]),
+      content: Schema.optional(Schema.NullOr(TextContent)),
       name: Schema.optional(Schema.String),
       tool_call_id: Schema.optional(Schema.String),
+      refusal: Schema.optional(Schema.NullOr(Schema.String)),
+      function_call: Schema.optional(
+        Schema.NullOr(Schema.Struct({ name: Schema.String, arguments: Schema.String })),
+      ),
       tool_calls: Schema.optional(
         Schema.Array(
           Schema.Struct({
@@ -61,17 +77,73 @@ const ChatRequest = Schema.Struct({
   ),
   verbosity: Schema.optional(Schema.NullOr(Schema.Literals(["low", "medium", "high"]))),
   service_tier: Schema.optional(Schema.NullOr(Schema.String)),
+  reasoning: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        effort: Schema.optional(Schema.NullOr(Schema.String)),
+        max_tokens: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+        exclude: Schema.optional(Schema.Boolean),
+        enabled: Schema.optional(Schema.Boolean),
+      }),
+    ),
+  ),
+  stream_options: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        include_usage: Schema.optional(Schema.Boolean),
+        include_obfuscation: Schema.optional(Schema.Boolean),
+      }),
+    ),
+  ),
+  response_format: Schema.optional(
+    Schema.NullOr(
+      Schema.Union([
+        Schema.Struct({ type: Schema.Literal("text") }),
+        Schema.Struct({ type: Schema.Literal("json_object") }),
+        Schema.Struct({
+          type: Schema.Literal("json_schema"),
+          json_schema: Schema.Struct({
+            name: Schema.String,
+            description: Schema.optional(Schema.String),
+            schema: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+            strict: Schema.optional(Schema.NullOr(Schema.Boolean)),
+          }),
+        }),
+      ]),
+    ),
+  ),
+  functions: Schema.optional(Schema.NullOr(Schema.Array(FunctionDefinition))),
+  function_call: Schema.optional(
+    Schema.NullOr(
+      Schema.Union([
+        Schema.Literals(["none", "auto"]),
+        Schema.Struct({ name: Schema.String }),
+      ]),
+    ),
+  ),
+  store: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  metadata: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.String))),
+  user: Schema.optional(Schema.NullOr(Schema.String)),
+  safety_identifier: Schema.optional(Schema.NullOr(Schema.String)),
+  prompt_cache_key: Schema.optional(Schema.NullOr(Schema.String)),
+  prompt_cache_retention: Schema.optional(Schema.NullOr(Schema.String)),
+  logprobs: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  top_logprobs: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 20 })))),
+  logit_bias: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Number))),
+  modalities: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  audio: Schema.optional(Schema.NullOr(Schema.Unknown)),
+  prediction: Schema.optional(Schema.NullOr(Schema.Unknown)),
+  web_search_options: Schema.optional(Schema.NullOr(Schema.Unknown)),
+  include_reasoning: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  top_k: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)))),
+  min_p: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })))),
+  repetition_penalty: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isGreaterThan(0)))),
   tools: Schema.optional(
     Schema.NullOr(
       Schema.Array(
         Schema.Struct({
           type: Schema.Literal("function"),
-          function: Schema.Struct({
-            name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64), Schema.isPattern(/^[\w-]+$/u)),
-            description: Schema.optional(Schema.NullOr(Schema.String)),
-            parameters: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-            strict: Schema.optional(Schema.NullOr(Schema.Boolean)),
-          }),
+          function: FunctionDefinition,
         }),
       ).check(Schema.isMaxLength(128)),
     ),
@@ -169,14 +241,16 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         }).pipe(Effect.provideContext(locationContext))
         if (!selected)
           return yield* failureResponse(
-            400,
+            404,
             `Unknown model "${body.model}". Use an exact model ID from GET /v1/models.`,
+            "model",
+            "model_not_found",
           )
         if (body.messages.length === 0)
           return yield* failureResponse(400, 'The "messages" field must contain at least one message.')
         const latest = body.messages.at(-1)
-        if (!latest || (latest.role !== "user" && latest.role !== "tool"))
-          return yield* failureResponse(400, "The final message must have the user or tool role.")
+        if (!latest || !["user", "tool", "function"].includes(latest.role))
+          return yield* failureResponse(400, "The final message must contain user or tool output.")
         if (
           body.messages.some(
             (message) =>
@@ -187,6 +261,8 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           return yield* failureResponse(400, "User, system, and developer messages must include text content.")
         if (body.messages.some((message) => message.role === "tool" && !message.tool_call_id))
           return yield* failureResponse(400, 'Tool messages must include "tool_call_id".')
+        if (body.messages.some((message) => message.role === "function" && !message.name))
+          return yield* failureResponse(400, 'Function messages must include "name".')
         if (
           body.messages.some(
             (message) =>
@@ -198,25 +274,57 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             400,
             '"tool_calls" is valid only on assistant messages and "tool_call_id" only on tool messages.',
           )
-        if (body.messages.some((message) => message.role === "assistant" && message.content == null && !message.tool_calls))
+        if (
+          body.messages.some(
+            (message) =>
+              message.role === "assistant" &&
+              message.content == null &&
+              !message.tool_calls?.length &&
+              !message.function_call,
+          )
+        )
           return yield* failureResponse(400, "Assistant messages must include text content or tool calls.")
-        const requestedTool = body.tool_choice
+        const functions = body.tools === undefined ? body.functions ?? [] : (body.tools ?? []).map((tool) => tool.function)
+        const legacyFunctions = body.tools == null && body.functions != null
+        const requestedTool =
+          body.tool_choice ??
+          (body.function_call == null
+            ? undefined
+            : typeof body.function_call === "string"
+              ? body.function_call
+              : { type: "function" as const, function: { name: body.function_call.name } })
         const ref = { id: selected.id, providerID: selected.providerID }
         const session = yield* sessions.create({ location, model: ref })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
-        if (system.length) {
+        const outputFormat =
+          body.response_format?.type === "json_object"
+            ? "Return a valid JSON object and no surrounding prose."
+            : body.response_format?.type === "json_schema"
+              ? `Return JSON matching this schema and no surrounding prose:\n${JSON.stringify(body.response_format.json_schema.schema ?? {})}`
+              : undefined
+        if (system.length || outputFormat) {
           yield* instructions.put({
             sessionID: session.id,
             key: InstructionEntry.Key.make("openai-instructions"),
-            value: `System and developer instructions from the client (apply them to this response):\n${system
-              .map((message) => `${message.role}:\n${message.content}`)
-              .join("\n\n")}`,
+            value: [
+              system.length
+                ? `System and developer instructions from the client (apply them to this response):\n${system
+                    .map((message) => `${message.role}:\n${contentText(message.content)}`)
+                    .join("\n\n")}`
+                : undefined,
+              outputFormat,
+            ]
+              .filter((entry) => entry !== undefined)
+              .join("\n\n"),
           })
         }
         const conversation = body.messages.filter((message) => message.role !== "system" && message.role !== "developer")
-        const prompt = conversation.length > 1
-          ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(conversation.slice(0, -1))}\n\nRespond to the latest message:\n${JSON.stringify(latest)}`
-          : latest.content ?? ""
+        const prompt =
+          conversation.length > 1
+            ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(conversation.slice(0, -1))}\n\nRespond to the latest message:\n${JSON.stringify(latest)}`
+            : latest.role === "user"
+              ? contentText(latest.content)
+              : JSON.stringify(latest)
         const requestedChoice =
           requestedTool == null
             ? undefined
@@ -224,15 +332,15 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               ? { type: requestedTool as "none" | "auto" | "required" }
               : { type: "tool" as const, name: requestedTool.function.name }
         const toolChoice =
-          requestedChoice || (body.parallel_tool_calls === false && (body.tools?.length ?? 0) > 0)
+          requestedChoice || (body.parallel_tool_calls === false && functions.length > 0)
             ? {
                 ...(requestedChoice ?? { type: "auto" as const }),
-                ...(body.parallel_tool_calls === false && body.tools && body.tools.length > 0
+                ...(body.parallel_tool_calls === false && functions.length > 0
                   ? { disableParallelToolUse: true }
                   : {}),
               }
             : undefined
-        const toolNames = new Set(body.tools?.map((tool) => tool.function.name) ?? [])
+        const toolNames = new Set(functions.map((tool) => tool.name))
         const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
         yield* sessions
           .prompt({
@@ -241,7 +349,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             metadata: {
               openaiCompatible: {
                 maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
-                reasoningEffort: body.reasoning_effort ?? undefined,
+                reasoningEffort: body.reasoning_effort ?? body.reasoning?.effort ?? undefined,
                 temperature: body.temperature ?? undefined,
                 topP: body.top_p ?? undefined,
                 frequencyPenalty: body.frequency_penalty ?? undefined,
@@ -250,10 +358,11 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
                 stop: body.stop == null ? undefined : Array.isArray(body.stop) ? body.stop : [body.stop],
                 textVerbosity: body.verbosity ?? undefined,
                 serviceTier: body.service_tier ?? undefined,
-                tools: (body.tools ?? []).map((tool) => ({
-                  name: tool.function.name,
-                  description: tool.function.description ?? "",
-                  inputSchema: tool.function.parameters ?? { type: "object", properties: {} },
+                responseFormat: body.response_format ?? undefined,
+                tools: functions.map((tool) => ({
+                  name: tool.name,
+                  description: tool.description ?? "",
+                  inputSchema: tool.parameters ?? { type: "object", properties: {} },
                 })),
                 toolChoice,
               },
@@ -279,6 +388,8 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             tokens,
             calls: yield* Ref.make<Array<FunctionCall>>([]),
             toolNames,
+            legacyFunctions,
+            includeUsage: body.stream_options?.include_usage === true,
             callNames: yield* Ref.make<ReadonlyMap<string, string>>(new Map()),
             context,
           })
@@ -310,7 +421,14 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               message: {
                 role: "assistant",
                 content: result.value.text || (result.value.calls.length > 0 ? null : ""),
-                ...(result.value.calls.length > 0
+                ...(result.value.calls.length > 0 && legacyFunctions
+                  ? {
+                      function_call: {
+                        name: result.value.calls[0].name,
+                        arguments: result.value.calls[0].arguments,
+                      },
+                    }
+                  : result.value.calls.length > 0
                   ? {
                       tool_calls: result.value.calls.map((call) => ({
                         id: call.id,
@@ -320,7 +438,12 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
                     }
                   : {}),
               },
-              finish_reason: result.value.calls.length > 0 ? "tool_calls" : finishReason(result.value.finish),
+              finish_reason:
+                result.value.calls.length > 0
+                  ? legacyFunctions
+                    ? "function_call"
+                    : "tool_calls"
+                  : finishReason(result.value.finish),
             },
           ],
           ...(usage ? { usage } : {}),
@@ -337,23 +460,8 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
     const record = yield* Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown))(raw).pipe(
       Effect.mapError(() => requestError("The request body must be a JSON object.")),
     )
-    const unsupported = Object.keys(record).find((key) => !Object.hasOwn(ChatRequest.fields, key))
-    if (unsupported) return yield* requestError(`Unsupported request field: "${unsupported}".`)
     if (!Array.isArray(record.messages))
-      return yield* requestError('The "messages" field must be an array of text messages.')
-    for (const [index, item] of record.messages.entries()) {
-      const message = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown))(item)
-      if (message._tag === "None") continue
-      const allowed = {
-        assistant: ["role", "content", "name", "tool_calls"],
-        developer: ["role", "content", "name"],
-        system: ["role", "content", "name"],
-        tool: ["role", "content", "name", "tool_call_id"],
-        user: ["role", "content", "name"],
-      }[String(message.value.role)]
-      const key = Object.keys(message.value).find((field) => !allowed?.includes(field))
-      if (key) return yield* requestError(`Unsupported message field "${key}" at messages[${index}].`)
-    }
+      return yield* requestError('The "messages" field must be an array.')
     const body = yield* Schema.decodeUnknownEffect(ChatRequest)(record).pipe(
       Effect.mapError(() => requestError("One or more Chat Completions request fields have invalid values.")),
     )
@@ -361,18 +469,23 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
       return yield* requestError('Specify only one of "max_tokens" or "max_completion_tokens".')
     if (body.n != null && body.n !== 1)
       return yield* requestError('Only one completion choice is supported; specify "n": 1.')
-    if (body.tools?.some((tool) => tool.function.strict === true))
-      return yield* requestError('Strict function schemas are not supported; omit "strict" or set it to false.')
-    if (body.tools && new Set(body.tools.map((tool) => tool.function.name)).size !== body.tools.length)
+    const functions = body.tools === undefined ? body.functions ?? [] : (body.tools ?? []).map((tool) => tool.function)
+    if (new Set(functions.map((tool) => tool.name)).size !== functions.length)
       return yield* requestError("Function tool names must be unique.")
-    const requestedTool = body.tool_choice
+    const requestedTool =
+      body.tool_choice ??
+      (body.function_call == null
+        ? undefined
+        : typeof body.function_call === "string"
+          ? body.function_call
+          : { type: "function" as const, function: { name: body.function_call.name } })
     if (
       typeof requestedTool === "object" &&
       requestedTool !== null &&
-      (!body.tools || !body.tools.some((tool) => tool.function.name === requestedTool.function.name))
+      !functions.some((tool) => tool.name === requestedTool.function.name)
     )
       return yield* requestError('The selected "tool_choice" must name a tool in "tools".')
-    if (body.tool_choice === "required" && !body.tools?.length)
+    if (requestedTool === "required" && functions.length === 0)
       return yield* requestError('The "required" tool choice requires at least one function in "tools".')
     return body
   })
@@ -399,6 +512,8 @@ function streamResponse<R>(input: {
   tokens: Ref.Ref<TokenUsage.Info>
   calls: Ref.Ref<Array<FunctionCall>>
   toolNames: ReadonlySet<string>
+  legacyFunctions: boolean
+  includeUsage: boolean
   callNames: Ref.Ref<ReadonlyMap<string, string>>
   context: Context.Context<R>
 }) {
@@ -409,7 +524,16 @@ function streamResponse<R>(input: {
       created: input.created,
       model: input.model,
       choices: [{ index: 0, delta, finish_reason: reason }],
-      ...(usage ? { usage } : {}),
+      ...(usage !== undefined ? { usage } : input.includeUsage ? { usage: null } : {}),
+    })}\n\n`
+  const encodeUsage = (usage: ReturnType<typeof openAIUsage>) =>
+    `data: ${JSON.stringify({
+      id: input.id,
+      object: "chat.completion.chunk",
+      created: input.created,
+      model: input.model,
+      choices: [],
+      usage,
     })}\n\n`
   const events = Stream.fromPull(Effect.succeed(input.pull)).pipe(
     Stream.filter((event) => event.data.sessionID === input.sessionID),
@@ -437,28 +561,35 @@ function streamResponse<R>(input: {
           }
           const calls = yield* Ref.get(input.calls)
           yield* Ref.set(input.calls, [...calls, call])
-          return encode(
-            {
-              tool_calls: [
+          return input.legacyFunctions
+            ? encode({ function_call: { name: call.name, arguments: call.arguments } }, null)
+            : encode(
                 {
-                  index: calls.length,
-                  id: call.id,
-                  type: "function",
-                  function: { name: call.name, arguments: call.arguments },
+                  tool_calls: [
+                    {
+                      index: calls.length,
+                      id: call.id,
+                      type: "function",
+                      function: { name: call.name, arguments: call.arguments },
+                    },
+                  ],
                 },
-              ],
-            },
-            null,
-          )
+                null,
+              )
         }
         if (event.type === SessionEvent.Execution.Succeeded.type) {
           yield* Ref.set(input.completed, true)
+          const usage = openAIUsage(yield* Ref.get(input.tokens))
           return (
             encode(
               {},
-              (yield* Ref.get(input.calls)).length > 0 ? "tool_calls" : finishReason(yield* Ref.get(input.finish)),
-              openAIUsage(yield* Ref.get(input.tokens)),
+              (yield* Ref.get(input.calls)).length > 0
+                ? input.legacyFunctions
+                  ? "function_call"
+                  : "tool_calls"
+                : finishReason(yield* Ref.get(input.finish)),
             ) +
+            (input.includeUsage ? encodeUsage(usage) : "") +
             "data: [DONE]\n\n"
           )
         }
@@ -467,7 +598,9 @@ function streamResponse<R>(input: {
           event.type === SessionEvent.Execution.Failed.type
             ? event.data.error.message
             : "OpenCode execution was interrupted."
-        return `data: ${JSON.stringify({ error: { message, type: "server_error" } })}\n\ndata: [DONE]\n\n`
+        return `data: ${JSON.stringify({
+          error: { message, type: "server_error", param: null, code: "upstream_error" },
+        })}\n\ndata: [DONE]\n\n`
       }),
     ),
     Stream.filter((chunk) => chunk !== ""),
@@ -475,7 +608,9 @@ function streamResponse<R>(input: {
       duration: CompletionTimeout,
       orElse: () =>
         Stream.make(
-          `data: ${JSON.stringify({ error: { message: "The request timed out.", type: "server_error" } })}\n\ndata: [DONE]\n\n`,
+          `data: ${JSON.stringify({
+            error: { message: "The request timed out.", type: "server_error", param: null, code: "timeout" },
+          })}\n\ndata: [DONE]\n\n`,
         ),
     }),
     Stream.ensuring(
@@ -562,8 +697,13 @@ function isTerminal(event: ObservedEvent): event is TerminalEvent {
 function openAIUsage(tokens: TokenUsage.Info) {
   const prompt = tokens.input + tokens.cache.read + tokens.cache.write
   const completion = tokens.output + tokens.reasoning
-  if (prompt + completion === 0) return undefined
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: tokens.cache.read + tokens.cache.write },
+    completion_tokens_details: { reasoning_tokens: tokens.reasoning },
+  }
 }
 
 function emptyUsage(): TokenUsage.Info {
@@ -589,24 +729,42 @@ function finishReason(reason: string | undefined) {
 }
 
 function failure(error: unknown) {
-  if (error instanceof RequestError) return failureResponse(error.status, error.message)
+  if (error instanceof RequestError)
+    return failureResponse(error.status, error.message, error.param ?? null, error.code ?? undefined)
   return failureResponse(500, "OpenCode could not complete the request.")
 }
 
-function failureResponse(status: number, message: string) {
+function failureResponse(status: number, message: string, param: string | null = null, code?: string) {
+  const type = status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error"
   return Effect.succeed(
     HttpServerResponse.jsonUnsafe(
-      { error: { message, type: status === 401 ? "authentication_error" : "invalid_request_error" } },
+      {
+        error: {
+          message,
+          type,
+          param,
+          code:
+            code ??
+            (status === 401 ? "invalid_api_key" : status === 504 ? "timeout" : status >= 500 ? "upstream_error" : "invalid_value"),
+        },
+      },
       { status, headers: status === 401 ? { "www-authenticate": "Bearer" } : undefined },
     ),
   )
 }
 
-function requestError(message: string, status = 400) {
-  return new RequestError({ message, status })
+function requestError(message: string, status = 400, param: string | null = null, code?: string) {
+  return new RequestError({ message, status, param, code })
 }
 
 class RequestError extends Schema.TaggedError<RequestError>()("OpenAI.RequestError", {
   message: Schema.String,
   status: Schema.Int,
+  param: Schema.optional(Schema.NullOr(Schema.String)),
+  code: Schema.optional(Schema.NullOr(Schema.String)),
 }) {}
+
+function contentText(content: ChatRequest["messages"][number]["content"]) {
+  if (typeof content === "string") return content
+  return content?.map((part) => part.text).join("") ?? ""
+}

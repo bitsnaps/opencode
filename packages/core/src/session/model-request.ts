@@ -100,6 +100,7 @@ export interface Input {
   readonly textVerbosity?: string
   /** Optional provider service tier. */
   readonly serviceTier?: string
+  readonly providerOptions?: Readonly<Record<string, unknown>>
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -337,7 +338,10 @@ export const layer = Layer.effect(
       )
       const entries = Object.entries(shaped.options)
       const generation = Object.fromEntries(entries.filter(([k]) => GENERATION_KEYS.has(k))) as GenerationOptionsFields
-      const providerOptions = Object.fromEntries(entries.filter(([k]) => !GENERATION_KEYS.has(k)))
+      const providerOptions = {
+        ...Object.fromEntries(entries.filter(([k]) => !GENERATION_KEYS.has(k))),
+        ...input.providerOptions,
+      }
       const affinity = SessionAffinity.get(session)
       const base = ai.request({
         model: model.model,

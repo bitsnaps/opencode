@@ -219,6 +219,20 @@ const OpenAIChatToolChoice = Schema.Union([
   }),
 ])
 
+const OpenAIChatResponseFormat = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("text") }),
+  Schema.Struct({ type: Schema.Literal("json_object") }),
+  Schema.Struct({
+    type: Schema.Literal("json_schema"),
+    json_schema: Schema.Struct({
+      name: Schema.String,
+      description: Schema.optional(Schema.String),
+      schema: Schema.optional(JsonObject),
+      strict: Schema.optional(Schema.Boolean),
+    }),
+  }),
+])
+
 export const bodyFields = {
   model: Schema.String,
   messages: Schema.Array(OpenAIChatMessage),
@@ -226,6 +240,7 @@ export const bodyFields = {
   tool_choice: Schema.optional(OpenAIChatToolChoice),
   stream: Schema.Literal(true),
   stream_options: Schema.optional(Schema.Struct({ include_usage: Schema.Boolean })),
+  response_format: Schema.optional(OpenAIChatResponseFormat),
   store: Schema.optional(Schema.Boolean),
   prompt_cache_key: Schema.optional(Schema.String),
   prompt_cache_retention: Schema.optional(Schema.String),
@@ -889,6 +904,7 @@ export const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (
   const hasHistory = hasToolHistory(request.messages)
   const hasActiveTools = flattened.tools.length > 0
   const custom = OpenAIFreeform.tools(request)
+  const responseFormat = Schema.decodeUnknownOption(OpenAIChatResponseFormat)(request.providerOptions?.responseFormat)
   const lowering = { ...options, cacheControl: options.cacheControl ?? declaredCacheControl(request), custom }
   return {
     model: request.model.id,
@@ -901,6 +917,7 @@ export const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (
         : flattened.tools.map((tool) => lowerTool(tool, lowering, supportsStrictMode, custom.get(tool.name))),
     tool_choice: hasActiveTools && request.toolChoice ? yield* lowerToolChoice(request.toolChoice, custom) : undefined,
     stream: true as const,
+    response_format: Option.getOrUndefined(responseFormat),
     ...((request.model.capabilities?.streamUsage ?? true) ? { stream_options: { include_usage: true } } : {}),
     ...(zaiToolStream && hasActiveTools ? { tool_stream: true } : {}),
     ...(maxTokensField === "max_completion_tokens"

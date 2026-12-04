@@ -64,6 +64,7 @@ const OpenAIRequestMetadata = Schema.Struct({
       disableParallelToolUse: Schema.optional(Schema.Boolean),
     }),
   ),
+  responseFormat: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 })
 
 type DrainInput = Parameters<Interface["drain"]>[0]
@@ -322,6 +323,7 @@ const layer = Layer.effect(
             reasoningEffort: openai?.reasoningEffort,
             textVerbosity: openai?.textVerbosity,
             serviceTier: openai?.serviceTier,
+            providerOptions: openai?.responseFormat ? { responseFormat: openai.responseFormat } : undefined,
             generation: openai
               ? {
                   temperature: openai.temperature,
