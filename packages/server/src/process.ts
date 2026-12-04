@@ -17,7 +17,7 @@ import { NetAddress } from "effect/net"
 import { createServer } from "node:http"
 import { ServerAuth } from "./auth"
 import { isAllowedCorsOrigin } from "./cors"
-import { authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
+import { authorizedBearerRequest, authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
 import { withoutParentSpan } from "./request-tracing"
 import { RequestSite } from "./request-site"
 import { createRoutes } from "./routes"
@@ -69,7 +69,15 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   }
   const urls = () => [...localURLs(), ...(remoteURLs?.() ?? [])]
   const application = yield* Ref.make(Option.none<App>())
-  const app = dispatch(password, status, application, options.app?.version ?? "unknown", urls, Global.Path.tmp)
+  const app = dispatch(
+    password,
+    status,
+    application,
+    options.app?.version ?? "unknown",
+    urls,
+    Global.Path.tmp,
+    options.openaiCompatible,
+  )
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
   yield* bound.http
     .serve(
@@ -189,6 +197,7 @@ function dispatch(
   version: string,
   urls: () => ReadonlyArray<string>,
   tmp: string,
+  openaiCompatible: boolean | undefined,
 ): App {
   const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode" })
   return Effect.gen(function* () {
@@ -204,10 +213,14 @@ function dispatch(
     if (
       !isPairingConnectURL(url) &&
       (!ready ||
-        (!hasPtyConnectTicketURL(url) && !hasPersistentPtyConnectTicketURL(url) && !hasMcpClientTicketURL(url))) &&
-      !(yield* authorizedRequest(request, auth))
-    )
-      return unauthorizedResponse(request)
+        (!hasPtyConnectTicketURL(url) && !hasPersistentPtyConnectTicketURL(url) && !hasMcpClientTicketURL(url)))
+    ) {
+      const openaiRoute = openaiCompatible && (url.pathname === "/v1" || url.pathname.startsWith("/v1/"))
+      const authorized =
+        (yield* authorizedRequest(request, auth)) ||
+        (openaiRoute && (yield* authorizedBearerRequest(request, auth)))
+      if (!authorized) return unauthorizedResponse(request)
+    }
     if (ready) return yield* app.value
     return unavailable(state)
   })

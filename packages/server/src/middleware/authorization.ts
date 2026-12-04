@@ -62,6 +62,14 @@ export function authorizedRequest(request: HttpServerRequest.HttpServerRequest, 
   )
 }
 
+export function authorizedBearerRequest(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
+  const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? "")?.[1]
+  if (!bearer) return Effect.succeed(false)
+  return Effect.succeed(
+    ServerAuth.authorized({ username: config.username, password: Redacted.make(bearer) }, config),
+  )
+}
+
 function authorizedSessionCookie(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
   const token = request.cookies[ServerAuth.sessionCookieName(request.headers.host)]
   if (!token) return false

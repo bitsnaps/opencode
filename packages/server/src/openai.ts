@@ -5,11 +5,12 @@ import { Session } from "@opencode/core/session"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { SessionEvent } from "@opencode/core/session/event"
 import { TokenUsage } from "@opencode/schema/token-usage"
-import { Clock, Context, Effect, Layer, Redacted, Ref, Schema, Stream } from "effect"
+import { Clock, Context, Effect, Layer, Ref, Schema, Stream } from "effect"
 import type { Pull } from "effect/Pull"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { ServerAuth } from "./auth"
 import { requestRef } from "./location"
+import { authorizedBearerRequest } from "./middleware/authorization"
 import type { ServerOptions } from "./options"
 
 const ChatRequest = Schema.Struct({
@@ -210,8 +211,7 @@ function authorize(request: HttpServerRequest.HttpServerRequest) {
   return Effect.gen(function* () {
     const config = yield* ServerAuth.Config
     if (!ServerAuth.required(config)) return
-    const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? "")?.[1]
-    if (bearer && ServerAuth.authorized({ username: "opencode", password: Redacted.make(bearer) }, config)) return
+    if (yield* authorizedBearerRequest(request, config)) return
     return yield* requestError("Authentication required.", 401)
   })
 }

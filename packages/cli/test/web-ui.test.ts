@@ -28,7 +28,16 @@ describe("web UI", () => {
         },
       })
       const server = yield* ServerProcess.start<never, never>(
-        { hostname: "127.0.0.1", port: 0, password: "secret", database: { path: ":memory:" } },
+        {
+          hostname: "127.0.0.1",
+          port: 0,
+          password: "secret",
+          openaiCompatible: true,
+          database: { path: ":memory:" },
+          config: { project: false },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+        },
         undefined,
         transform,
       )
@@ -64,6 +73,27 @@ describe("web UI", () => {
           yield* Effect.promise(() => response.arrayBuffer())
         }),
       )
+      const requestModels = (authorization?: string) =>
+        Effect.promise(() =>
+          fetch(new URL("/v1/models", origin), {
+            headers: authorization ? { authorization } : undefined,
+          }),
+        )
+      expect((yield* requestModels()).status).toBe(401)
+      expect((yield* requestModels("Bearer invalid")).status).toBe(401)
+      const models = yield* requestModels("Bearer secret")
+      expect(models.status).toBe(200)
+      expect(models.headers.get("content-type")).toContain("application/json")
+      expect(yield* Effect.promise(() => models.json())).toEqual({
+        object: "list",
+        data: expect.any(Array),
+      })
+
+      const bearerOnApi = yield* Effect.promise(() =>
+        fetch(new URL("/api/info", origin), { headers: { authorization: "Bearer secret" } }),
+      )
+      expect(bearerOnApi.status).toBe(401)
+
       const response = yield* Effect.promise(() =>
         fetch(new URL("/api/info", origin), { headers: { authorization: `Basic ${btoa("opencode:secret")}` } }),
       )
@@ -88,6 +118,7 @@ describe("web UI", () => {
       expect(authorized.status).toBe(200)
       yield* Effect.promise(() => authorized.arrayBuffer())
     }).pipe(Effect.provide(NodeFileSystem.layer)),
+    { timeout: 15_000 },
   )
 
   test("sends embedded brotli bytes as they are to browsers that accept them", async () => {
