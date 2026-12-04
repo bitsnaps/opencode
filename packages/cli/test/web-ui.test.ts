@@ -164,6 +164,11 @@ describe("web UI", () => {
                     urls: [origin],
                     paths: { tmp: "/tmp/opencode" },
                   })
+                if (pathname === "/v1/models")
+                  return HttpServerResponse.jsonUnsafe({
+                    object: "list",
+                    data: [],
+                  })
                 return yield* Effect.fail(
                   new HttpServerError.HttpServerError({
                     reason: new HttpServerError.RouteNotFound({ request }),
@@ -181,6 +186,14 @@ describe("web UI", () => {
             urls: [origin],
             paths: { tmp: "/tmp/opencode" },
           })
+
+          const models = yield* Effect.promise(() => fetch(`${origin}/v1/models`))
+          expect(models.headers.get("content-type")).toContain("application/json")
+          expect(yield* Effect.promise(() => models.json())).toEqual({ object: "list", data: [] })
+
+          const missingV1 = yield* Effect.promise(() => fetch(`${origin}/v1/missing`))
+          expect(missingV1.status).toBe(404)
+          expect(yield* Effect.promise(() => missingV1.text())).toBe("")
 
           const missing = yield* Effect.promise(() => fetch(`${origin}/api/missing`))
           expect(missing.status).toBe(404)
