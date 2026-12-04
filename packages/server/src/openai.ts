@@ -21,9 +21,32 @@ const ChatRequest = Schema.Struct({
       content: Schema.String,
     }),
   ),
-  stream: Schema.optional(Schema.Boolean),
-  max_tokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
-  max_completion_tokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  stream: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  n: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 128 })))),
+  max_tokens: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+  max_completion_tokens: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+  reasoning_effort: Schema.optional(
+    Schema.NullOr(Schema.Literals(["none", "minimal", "low", "medium", "high", "xhigh", "max"])),
+  ),
+  temperature: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 2 })))),
+  top_p: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })))),
+  frequency_penalty: Schema.optional(
+    Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: -2, maximum: 2 }))),
+  ),
+  presence_penalty: Schema.optional(
+    Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: -2, maximum: 2 }))),
+  ),
+  seed: Schema.optional(Schema.NullOr(Schema.Int)),
+  stop: Schema.optional(
+    Schema.NullOr(
+      Schema.Union([
+        Schema.String,
+        Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
+      ]),
+    ),
+  ),
+  verbosity: Schema.optional(Schema.NullOr(Schema.Literals(["low", "medium", "high"]))),
+  service_tier: Schema.optional(Schema.NullOr(Schema.String)),
 })
 
 type ChatRequest = typeof ChatRequest.Type
@@ -131,9 +154,20 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           .prompt({
             sessionID: session.id,
             text: prompt,
-            ...(body.max_tokens === undefined && body.max_completion_tokens === undefined
-              ? {}
-              : { metadata: { openaiCompatible: { maxTokens: body.max_tokens ?? body.max_completion_tokens } } }),
+            metadata: {
+              openaiCompatible: {
+                maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
+                reasoningEffort: body.reasoning_effort ?? undefined,
+                temperature: body.temperature ?? undefined,
+                topP: body.top_p ?? undefined,
+                frequencyPenalty: body.frequency_penalty ?? undefined,
+                presencePenalty: body.presence_penalty ?? undefined,
+                seed: body.seed ?? undefined,
+                stop: body.stop == null ? undefined : Array.isArray(body.stop) ? body.stop : [body.stop],
+                textVerbosity: body.verbosity ?? undefined,
+                serviceTier: body.service_tier ?? undefined,
+              },
+            },
           })
           .pipe(Effect.provideContext(locationContext))
         const id = `chatcmpl-${crypto.randomUUID()}`
@@ -198,9 +232,7 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
     const record = yield* Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown))(raw).pipe(
       Effect.mapError(() => requestError("The request body must be a JSON object.")),
     )
-    const unsupported = Object.keys(record).find(
-      (key) => !["model", "messages", "stream", "max_tokens", "max_completion_tokens"].includes(key),
-    )
+    const unsupported = Object.keys(record).find((key) => !Object.hasOwn(ChatRequest.fields, key))
     if (unsupported) return yield* requestError(`Unsupported request field: "${unsupported}".`)
     if (!Array.isArray(record.messages))
       return yield* requestError('The "messages" field must be an array of text messages.')
@@ -211,13 +243,12 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
       if (key) return yield* requestError(`Unsupported message field "${key}" at messages[${index}].`)
     }
     const body = yield* Schema.decodeUnknownEffect(ChatRequest)(record).pipe(
-      Effect.mapError(
-        () =>
-          requestError("Expected model, a non-empty array of supported text messages, and optional stream."),
-      ),
+      Effect.mapError(() => requestError("One or more Chat Completions request fields have invalid values.")),
     )
-    if (body.max_tokens !== undefined && body.max_completion_tokens !== undefined)
+    if (body.max_tokens != null && body.max_completion_tokens != null)
       return yield* requestError('Specify only one of "max_tokens" or "max_completion_tokens".')
+    if (body.n != null && body.n !== 1)
+      return yield* requestError('Only one completion choice is supported; specify "n": 1.')
     return body
   })
 }

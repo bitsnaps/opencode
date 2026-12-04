@@ -92,6 +92,14 @@ export interface Input {
   readonly inputTokens?: { readonly measured: number; readonly estimated: number }
   /** Optional per-request output limit. */
   readonly maxTokens?: number
+  /** Optional per-request generation knobs. */
+  readonly generation?: Partial<GenerationOptionsFields>
+  /** Optional provider reasoning effort. */
+  readonly reasoningEffort?: string
+  /** Optional provider text verbosity. */
+  readonly textVerbosity?: string
+  /** Optional provider service tier. */
+  readonly serviceTier?: string
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -302,8 +310,13 @@ export const layer = Layer.effect(
           options:
             kind === "primary"
               ? {
+                  ...input.generation,
+                  stop: input.generation?.stop ? [...input.generation.stop] : undefined,
+                  ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
+                  ...(input.textVerbosity === undefined ? {} : { textVerbosity: input.textVerbosity }),
+                  ...(input.serviceTier === undefined ? {} : { serviceTier: input.serviceTier }),
                   maxTokens: Math.min(
-                    input.maxTokens ?? OUTPUT_TOKEN_MAX,
+                    input.maxTokens ?? input.generation?.maxTokens ?? OUTPUT_TOKEN_MAX,
                     outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM),
                   ),
                 }

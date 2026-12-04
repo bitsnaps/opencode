@@ -54,19 +54,19 @@ it.live("rejects unsupported Chat Completions fields without executing a session
           body: JSON.stringify({
             model: "provider/model",
             messages: [{ role: "user", content: "hello" }],
-            n: 2,
+            unsupported_option: true,
           }),
         }),
       ),
     )
     expect(response.status).toBe(400)
     expect(yield* Effect.promise(() => response.json())).toEqual({
-      error: { message: 'Unsupported request field: "n".', type: "invalid_request_error" },
+      error: { message: 'Unsupported request field: "unsupported_option".', type: "invalid_request_error" },
     })
   }),
 )
 
-it.live("validates and applies Chat Completions output token limits", () =>
+it.live("validates and applies supported Chat Completions generation parameters", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture
     const invalid = yield* fixture.request({
@@ -75,6 +75,20 @@ it.live("validates and applies Chat Completions output token limits", () =>
       max_tokens: 0,
     })
     expect(invalid.status).toBe(400)
+
+    const invalidEffort = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      reasoning_effort: "extreme",
+    })
+    expect(invalidEffort.status).toBe(400)
+
+    const invalidTemperature = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      temperature: 2.1,
+    })
+    expect(invalidTemperature.status).toBe(400)
 
     const conflicting = yield* fixture.request({
       model: "fixture/chat",
@@ -88,9 +102,30 @@ it.live("validates and applies Chat Completions output token limits", () =>
       model: "fixture/chat",
       messages: [{ role: "user", content: "Say hello" }],
       max_tokens: 7,
+      reasoning_effort: "high",
+      temperature: 0.4,
+      top_p: 0.8,
+      presence_penalty: 0.2,
+      frequency_penalty: -0.3,
+      seed: 123,
+      stop: ["END", "DONE"],
+      verbosity: "low",
+      service_tier: "default",
+      n: 1,
     })
     expect(response.status).toBe(200)
-    expect(fixture.requests.at(-1)).toMatchObject({ max_completion_tokens: 7 })
+    expect(fixture.requests.at(-1)).toMatchObject({
+      max_completion_tokens: 7,
+      reasoning_effort: "high",
+      temperature: 0.4,
+      top_p: 0.8,
+      presence_penalty: 0.2,
+      frequency_penalty: -0.3,
+      seed: 123,
+      stop: ["END", "DONE"],
+      verbosity: "low",
+      service_tier: "default",
+    })
 
     const alias = yield* fixture.request({
       model: "fixture/chat",
@@ -99,6 +134,13 @@ it.live("validates and applies Chat Completions output token limits", () =>
     })
     expect(alias.status).toBe(200)
     expect(fixture.requests.at(-1)).toMatchObject({ max_completion_tokens: 9 })
+
+    const multiple = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      n: 2,
+    })
+    expect(multiple.status).toBe(400)
   }),
   15_000,
 )

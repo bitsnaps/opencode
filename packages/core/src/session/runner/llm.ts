@@ -38,7 +38,16 @@ import { MAX_STEPS_PROMPT } from "./max-steps.js"
 const CONTINUE_AFTER_OUTPUT_LIMIT =
   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
 const OpenAIRequestMetadata = Schema.Struct({
-  maxTokens: Schema.Int.check(Schema.isGreaterThan(0)),
+  maxTokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  reasoningEffort: Schema.optional(Schema.String),
+  temperature: Schema.optional(Schema.Number),
+  topP: Schema.optional(Schema.Number),
+  frequencyPenalty: Schema.optional(Schema.Number),
+  presencePenalty: Schema.optional(Schema.Number),
+  seed: Schema.optional(Schema.Int),
+  stop: Schema.optional(Schema.Array(Schema.String)),
+  textVerbosity: Schema.optional(Schema.String),
+  serviceTier: Schema.optional(Schema.String),
 })
 
 type DrainInput = Parameters<Interface["drain"]>[0]
@@ -273,7 +282,8 @@ const layer = Layer.effect(
           (message) => message.type === "user" && message.metadata?.openaiCompatible !== undefined,
         )?.metadata?.openaiCompatible
         const requestOptions = Schema.decodeUnknownOption(OpenAIRequestMetadata)(requestMetadata)
-        const maxTokens = requestOptions._tag === "Some" ? requestOptions.value.maxTokens : undefined
+        const openai = requestOptions._tag === "Some" ? requestOptions.value : undefined
+        const maxTokens = openai?.maxTokens
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
@@ -289,6 +299,19 @@ const layer = Layer.effect(
             webSocket: "session",
             inputTokens: estimate,
             maxTokens,
+            reasoningEffort: openai?.reasoningEffort,
+            textVerbosity: openai?.textVerbosity,
+            serviceTier: openai?.serviceTier,
+            generation: openai
+              ? {
+                  temperature: openai.temperature,
+                  topP: openai.topP,
+                  frequencyPenalty: openai.frequencyPenalty,
+                  presencePenalty: openai.presencePenalty,
+                  seed: openai.seed,
+                  stop: openai.stop,
+                }
+              : undefined,
           })
           .pipe(
             // The hook event holds every message from before images are bounded, screenshots included, and is a separate
