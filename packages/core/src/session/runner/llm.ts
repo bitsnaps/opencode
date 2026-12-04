@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Effect, Exit, FiberMap, Layer, Schema } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
@@ -37,6 +37,9 @@ import { MAX_STEPS_PROMPT } from "./max-steps.js"
 
 const CONTINUE_AFTER_OUTPUT_LIMIT =
   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+const OpenAIRequestMetadata = Schema.Struct({
+  maxTokens: Schema.Int.check(Schema.isGreaterThan(0)),
+})
 
 type DrainInput = Parameters<Interface["drain"]>[0]
 
@@ -266,6 +269,11 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
         })
+        const requestMetadata = loaded.messages.findLast(
+          (message) => message.type === "user" && message.metadata?.openaiCompatible !== undefined,
+        )?.metadata?.openaiCompatible
+        const requestOptions = Schema.decodeUnknownOption(OpenAIRequestMetadata)(requestMetadata)
+        const maxTokens = requestOptions._tag === "Some" ? requestOptions.value.maxTokens : undefined
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
@@ -280,6 +288,7 @@ const layer = Layer.effect(
             toolChoice: stepLimitReached ? "none" : undefined,
             webSocket: "session",
             inputTokens: estimate,
+            maxTokens,
           })
           .pipe(
             // The hook event holds every message from before images are bounded, screenshots included, and is a separate
@@ -344,6 +353,7 @@ const layer = Layer.effect(
             if (outcome.freshAssistant) assistantMessageID = SessionMessage.ID.create()
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
+            if (maxTokens !== undefined) return false
             // The current response is included. User input or any other finish breaks the streak.
             const recent = yield* db
               .select({

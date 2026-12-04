@@ -90,6 +90,8 @@ export interface Input {
   readonly webSocket?: "session"
   /** Prompt size, measured by the provider or estimated. The default output limit leaves room for it. */
   readonly inputTokens?: { readonly measured: number; readonly estimated: number }
+  /** Optional per-request output limit. */
+  readonly maxTokens?: number
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -299,7 +301,12 @@ export const layer = Layer.effect(
           messages: input.messages,
           options:
             kind === "primary"
-              ? { maxTokens: outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM) }
+              ? {
+                  maxTokens: Math.min(
+                    input.maxTokens ?? OUTPUT_TOKEN_MAX,
+                    outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM),
+                  ),
+                }
               : kind === "compaction"
                 ? { maxTokens: outputLimit(model.limit, input.inputTokens) }
                 : {},

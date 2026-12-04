@@ -22,6 +22,8 @@ const ChatRequest = Schema.Struct({
     }),
   ),
   stream: Schema.optional(Schema.Boolean),
+  max_tokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  max_completion_tokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
 })
 
 type ChatRequest = typeof ChatRequest.Type
@@ -125,7 +127,15 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(history)}\n\nRespond to the latest user message:\n${user.content}`
           : user.content
         const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
-        yield* sessions.prompt({ sessionID: session.id, text: prompt }).pipe(Effect.provideContext(locationContext))
+        yield* sessions
+          .prompt({
+            sessionID: session.id,
+            text: prompt,
+            ...(body.max_tokens === undefined && body.max_completion_tokens === undefined
+              ? {}
+              : { metadata: { openaiCompatible: { maxTokens: body.max_tokens ?? body.max_completion_tokens } } }),
+          })
+          .pipe(Effect.provideContext(locationContext))
         const id = `chatcmpl-${crypto.randomUUID()}`
         const created = Math.floor((yield* Clock.currentTimeMillis) / 1000)
         if (body.stream) {
@@ -188,7 +198,9 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
     const record = yield* Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown))(raw).pipe(
       Effect.mapError(() => requestError("The request body must be a JSON object.")),
     )
-    const unsupported = Object.keys(record).find((key) => !["model", "messages", "stream"].includes(key))
+    const unsupported = Object.keys(record).find(
+      (key) => !["model", "messages", "stream", "max_tokens", "max_completion_tokens"].includes(key),
+    )
     if (unsupported) return yield* requestError(`Unsupported request field: "${unsupported}".`)
     if (!Array.isArray(record.messages))
       return yield* requestError('The "messages" field must be an array of text messages.')
@@ -198,12 +210,15 @@ function parseBody(request: HttpServerRequest.HttpServerRequest) {
       const key = Object.keys(message.value).find((field) => !["role", "content"].includes(field))
       if (key) return yield* requestError(`Unsupported message field "${key}" at messages[${index}].`)
     }
-    return yield* Schema.decodeUnknownEffect(ChatRequest)(record).pipe(
+    const body = yield* Schema.decodeUnknownEffect(ChatRequest)(record).pipe(
       Effect.mapError(
         () =>
           requestError("Expected model, a non-empty array of supported text messages, and optional stream."),
       ),
     )
+    if (body.max_tokens !== undefined && body.max_completion_tokens !== undefined)
+      return yield* requestError('Specify only one of "max_tokens" or "max_completion_tokens".')
+    return body
   })
 }
 

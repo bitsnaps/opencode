@@ -66,6 +66,43 @@ it.live("rejects unsupported Chat Completions fields without executing a session
   }),
 )
 
+it.live("validates and applies Chat Completions output token limits", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const invalid = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      max_tokens: 0,
+    })
+    expect(invalid.status).toBe(400)
+
+    const conflicting = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      max_tokens: 7,
+      max_completion_tokens: 9,
+    })
+    expect(conflicting.status).toBe(400)
+
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      max_tokens: 7,
+    })
+    expect(response.status).toBe(200)
+    expect(fixture.requests.at(-1)).toMatchObject({ max_completion_tokens: 7 })
+
+    const alias = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Say hello" }],
+      max_completion_tokens: 9,
+    })
+    expect(alias.status).toBe(200)
+    expect(fixture.requests.at(-1)).toMatchObject({ max_completion_tokens: 9 })
+  }),
+  15_000,
+)
+
 it.live("returns a non-streaming completion from a fresh OpenCode session", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture
