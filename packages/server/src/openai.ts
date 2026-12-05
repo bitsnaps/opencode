@@ -28,6 +28,7 @@ const FunctionDefinition = Schema.Struct({
 
 const ChatRequest = Schema.Struct({
   model: Schema.String,
+  debug: Schema.optional(Schema.Boolean),
   messages: Schema.Array(
     Schema.Struct({
       role: Schema.Literals(["system", "developer", "user", "assistant", "tool", "function"]),
@@ -165,6 +166,19 @@ const ChatRequest = Schema.Struct({
 
 type ChatRequest = typeof ChatRequest.Type
 type FunctionCall = { readonly id: string; readonly name: string; readonly arguments: string }
+type OpenAIDebugAttempt = {
+  model: string
+  session_id: string
+  outcome: "running" | "succeeded" | "failed"
+  error?: { type: string; status?: number; message: string }
+}
+type OpenAIDebug = {
+  requested_model: string
+  location_directory: string
+  available_models: string[]
+  fallback_models: string[]
+  attempts: Array<OpenAIDebugAttempt>
+}
 type TerminalEvent =
   | typeof SessionEvent.Execution.Succeeded.Type
   | typeof SessionEvent.Execution.Failed.Type
@@ -297,7 +311,17 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               : { type: "function" as const, function: { name: body.function_call.name } })
         const ref = { id: selected.id, providerID: selected.providerID }
         const fallbacks = freeFallbackModels(available, selected)
+        const debug = body.debug
+          ? {
+              requested_model: body.model,
+              location_directory: location.directory,
+              available_models: available.map(modelName),
+              fallback_models: fallbacks.map(modelName),
+              attempts: [] as Array<OpenAIDebugAttempt>,
+            }
+          : undefined
         const session = yield* sessions.create({ location, model: ref })
+        debug?.attempts.push({ model: modelName(selected), session_id: session.id, outcome: "running" })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
         const outputFormat =
           body.response_format?.type === "json_object"
@@ -406,6 +430,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             created,
             model: selected,
             fallbacks,
+            debug,
             startFallback,
             sessions,
             completed,
@@ -440,8 +465,20 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           }
           const terminal = result.value.terminal
           const error = terminal?.type === SessionEvent.Execution.Failed.type ? terminal.data.error : undefined
+          if (terminal?.type === SessionEvent.Execution.Succeeded.type && debug) {
+            const attempt = debug.attempts.at(-1)
+            if (attempt) attempt.outcome = "succeeded"
+          }
+          if (error && debug) {
+            const attempt = debug.attempts.at(-1)
+            if (attempt) {
+              attempt.outcome = "failed"
+              attempt.error = { type: error.type, status: error.status, message: error.message }
+            }
+          }
           if (
-            error?.type === "provider.free-limit" &&
+            error &&
+            retryableFreeModelError(error, currentModel) &&
             result.value.text.length === 0 &&
             result.value.calls.length === 0 &&
             remaining[0]
@@ -449,9 +486,10 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             currentModel = remaining[0]
             remaining = remaining.slice(1)
             currentSessionID = yield* startFallback(currentModel)
+            debug?.attempts.push({ model: modelName(currentModel), session_id: currentSessionID, outcome: "running" })
             continue
           }
-          if (error) return yield* executionFailureResponse(error)
+          if (error) return yield* executionFailureResponse(error, debug)
           if (terminal?.type === SessionEvent.Execution.Interrupted.type)
             return yield* failureResponse(502, "OpenCode execution was interrupted.")
           const usage = openAIUsage(result.value.tokens)
@@ -492,6 +530,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               },
             ],
             ...(usage ? { usage } : {}),
+            ...(debug ? { debug } : {}),
           })
         }
       }),
@@ -553,6 +592,7 @@ function streamResponse<R>(input: {
   created: number
   model: Model.Info
   fallbacks: ReadonlyArray<Model.Info>
+  debug: OpenAIDebug | undefined
   startFallback: (model: Model.Info) => Effect.Effect<Session.ID, unknown, R>
   sessions: Session.Interface
   completed: Ref.Ref<boolean>
@@ -652,6 +692,8 @@ function streamResponse<R>(input: {
           }
           if (event.type === SessionEvent.Execution.Succeeded.type) {
             yield* Ref.set(input.completed, true)
+            const attempt = input.debug?.attempts.at(-1)
+            if (attempt) attempt.outcome = "succeeded"
             const usage = openAIUsage(yield* Ref.get(input.tokens))
             return (
               (yield* role(model)) +
@@ -670,13 +712,27 @@ function streamResponse<R>(input: {
           }
           if (
             event.type === SessionEvent.Execution.Failed.type &&
-            event.data.error.type === "provider.free-limit" &&
+            retryableFreeModelError(event.data.error, model) &&
             !(yield* Ref.get(input.outputSent)) &&
             fallbacks[0]
           ) {
             const fallback = fallbacks[0]
+            const attempt = input.debug?.attempts.at(-1)
+            if (attempt) {
+              attempt.outcome = "failed"
+              attempt.error = {
+                type: event.data.error.type,
+                status: event.data.error.status,
+                message: event.data.error.message,
+              }
+            }
             const fallbackSessionID = yield* input.startFallback(fallback)
             yield* Ref.set(input.activeSessionID, fallbackSessionID)
+            input.debug?.attempts.push({
+              model: modelName(fallback),
+              session_id: fallbackSessionID,
+              outcome: "running",
+            })
             yield* Ref.set(input.finish, undefined)
             yield* Ref.set(input.tokens, emptyUsage())
             yield* Ref.set(input.calls, [])
@@ -689,6 +745,17 @@ function streamResponse<R>(input: {
             return ""
           }
           yield* Ref.set(input.completed, true)
+          if (event.type === SessionEvent.Execution.Failed.type) {
+            const attempt = input.debug?.attempts.at(-1)
+            if (attempt) {
+              attempt.outcome = "failed"
+              attempt.error = {
+                type: event.data.error.type,
+                status: event.data.error.status,
+                message: event.data.error.message,
+              }
+            }
+          }
           const error =
             event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined
           return `data: ${JSON.stringify({
@@ -700,6 +767,7 @@ function streamResponse<R>(input: {
                   param: null,
                   code: "upstream_error",
                 },
+            ...(input.debug ? { debug: input.debug } : {}),
           })}\n\n`
         }),
       ),
@@ -830,6 +898,16 @@ function freeFallbackModels(available: ReadonlyArray<Model.Info>, selected: Mode
   )
 }
 
+function retryableFreeModelError(error: SessionError.Error, model: Model.Info) {
+  if (error.type === "provider.free-limit") return model.cost.every((cost) => cost.input <= 0)
+  if (model.cost.some((cost) => cost.input > 0)) return false
+  if (error.type === "provider.no-route") return /^Model unavailable: opencode\//i.test(error.message)
+  return (
+    error.type === "provider.invalid-request" &&
+    /^Upstream request failed: Model is unavailable\.?$/i.test(error.message)
+  )
+}
+
 function modelName(model: Model.Info) {
   return `${model.providerID}/${model.id}`
 }
@@ -869,6 +947,7 @@ function failureResponse(
   code?: string,
   errorType?: string,
   headers?: Record<string, string>,
+  debug?: OpenAIDebug,
 ) {
   const type = errorType ?? (status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error")
   return Effect.succeed(
@@ -881,6 +960,7 @@ function failureResponse(
           code:
             code ??
             (status === 401 ? "invalid_api_key" : status === 504 ? "timeout" : status >= 500 ? "upstream_error" : "invalid_value"),
+          ...(debug ? { debug } : {}),
         },
       },
       {
@@ -894,7 +974,7 @@ function failureResponse(
   )
 }
 
-function executionFailureResponse(error: SessionError.Error) {
+function executionFailureResponse(error: SessionError.Error, debug?: OpenAIDebug) {
   const formatted = openAIExecutionError(error)
   return failureResponse(
     formatted.status,
@@ -903,6 +983,7 @@ function executionFailureResponse(error: SessionError.Error) {
     formatted.code,
     formatted.type,
     formatted.headers,
+    debug,
   )
 }
 

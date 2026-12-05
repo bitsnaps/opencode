@@ -163,6 +163,45 @@ it.live("retries a free-model quota failure on the next free model", () =>
   15_000,
 )
 
+it.live("retries an unavailable model and returns opt-in diagnostics when all free models fail", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const retried = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-model-unavailable" }],
+    })
+    expect(retried.status).toBe(200)
+    expect(yield* Effect.promise(() => retried.json())).toMatchObject({
+      model: "fixture/chat-free",
+      choices: [{ message: { content: "Hello" } }],
+    })
+
+    const failed = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-model-unavailable-all" }],
+      debug: true,
+    })
+    expect(failed.status).toBe(502)
+    const result = yield* Effect.promise(() => failed.json())
+    expect(result.error.debug.requested_model).toBe("fixture/chat")
+    expect(result.error.debug.available_models).toContain("fixture/chat")
+    expect(result.error.debug.available_models).toContain("fixture/chat-free")
+    expect(result.error.debug.fallback_models).toEqual(["fixture/chat-free"])
+    expect(result.error.debug.attempts).toHaveLength(2)
+    expect(result.error.debug.attempts[0]).toMatchObject({
+      model: "fixture/chat",
+      outcome: "failed",
+      error: { type: "provider.invalid-request", status: 400 },
+    })
+    expect(result.error.debug.attempts[1]).toMatchObject({
+      model: "fixture/chat-free",
+      outcome: "failed",
+      error: { type: "provider.invalid-request", status: 400 },
+    })
+  }),
+  15_000,
+)
+
 it.live("validates and applies supported Chat Completions generation parameters", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture
@@ -455,19 +494,35 @@ const completionFixture = Effect.gen(function* () {
       const requestBody = await request.clone().json()
       requests.push(requestBody)
       const requestText = JSON.stringify(requestBody)
+      const unavailable =
+        typeof requestBody === "object" &&
+        requestBody !== null &&
+        "model" in requestBody &&
+        typeof requestBody.model === "string" &&
+        requestText.includes("trigger-model-unavailable") &&
+        (requestText.includes("trigger-model-unavailable-all") || requestBody.model === "chat")
       if (
         typeof requestBody === "object" &&
         requestBody !== null &&
         "model" in requestBody &&
         (requestText.includes("trigger-free-usage-limit") ||
-          (requestBody.model === "chat" && requestText.includes("trigger-free-model-fallback")))
+          (requestBody.model === "chat" && requestText.includes("trigger-free-model-fallback")) ||
+          unavailable)
       )
         return new Response(
           JSON.stringify({
             type: "error",
-            error: { type: "FreeUsageLimitError", message: "Rate limit exceeded. Please try again later." },
+            error: unavailable
+              ? { type: "server_error", message: "Upstream request failed: Model is unavailable." }
+              : { type: "FreeUsageLimitError", message: "Rate limit exceeded. Please try again later." },
           }),
-          { status: 429, headers: { "content-type": "application/json", "retry-after": "3600" } },
+          {
+            status: unavailable ? 400 : 429,
+            headers: {
+              "content-type": "application/json",
+              ...(unavailable ? {} : { "retry-after": "3600" }),
+            },
+          },
         )
       const hasTools =
         typeof requestBody === "object" &&
