@@ -4,6 +4,7 @@ import { Model } from "@opencode/core/model"
 import { Session } from "@opencode/core/session"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { SessionEvent } from "@opencode/core/session/event"
+import { SessionError } from "@opencode/schema/session-error"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Clock, Context, Effect, Layer, Ref, Schema, Stream } from "effect"
 import type { Pull } from "effect/Pull"
@@ -406,7 +407,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           return yield* failureResponse(504, "The request timed out while waiting for OpenCode execution.")
         }
         if (result.value.terminal?.type === SessionEvent.Execution.Failed.type)
-          return yield* failureResponse(502, result.value.terminal.data.error.message)
+          return yield* executionFailureResponse(result.value.terminal.data.error)
         if (result.value.terminal?.type === SessionEvent.Execution.Interrupted.type)
           return yield* failureResponse(502, "OpenCode execution was interrupted.")
         const usage = openAIUsage(result.value.tokens)
@@ -594,13 +595,18 @@ function streamResponse<R>(input: {
           )
         }
         yield* Ref.set(input.completed, true)
-        const message =
-          event.type === SessionEvent.Execution.Failed.type
-            ? event.data.error.message
-            : "OpenCode execution was interrupted."
+        const error =
+          event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined
         return `data: ${JSON.stringify({
-          error: { message, type: "server_error", param: null, code: "upstream_error" },
-        })}\n\ndata: [DONE]\n\n`
+          error: error
+            ? { message: error.message, type: error.type, param: null, code: error.code }
+            : {
+                message: "OpenCode execution was interrupted.",
+                type: "server_error",
+                param: null,
+                code: "upstream_error",
+              },
+        })}\n\n`
       }),
     ),
     Stream.filter((chunk) => chunk !== ""),
@@ -610,7 +616,7 @@ function streamResponse<R>(input: {
         Stream.make(
           `data: ${JSON.stringify({
             error: { message: "The request timed out.", type: "server_error", param: null, code: "timeout" },
-          })}\n\ndata: [DONE]\n\n`,
+          })}\n\n`,
         ),
     }),
     Stream.ensuring(
@@ -734,8 +740,15 @@ function failure(error: unknown) {
   return failureResponse(500, "OpenCode could not complete the request.")
 }
 
-function failureResponse(status: number, message: string, param: string | null = null, code?: string) {
-  const type = status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error"
+function failureResponse(
+  status: number,
+  message: string,
+  param: string | null = null,
+  code?: string,
+  errorType?: string,
+  headers?: Record<string, string>,
+) {
+  const type = errorType ?? (status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error")
   return Effect.succeed(
     HttpServerResponse.jsonUnsafe(
       {
@@ -748,9 +761,48 @@ function failureResponse(status: number, message: string, param: string | null =
             (status === 401 ? "invalid_api_key" : status === 504 ? "timeout" : status >= 500 ? "upstream_error" : "invalid_value"),
         },
       },
-      { status, headers: status === 401 ? { "www-authenticate": "Bearer" } : undefined },
+      {
+        status,
+        headers: {
+          ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
+          ...headers,
+        },
+      },
     ),
   )
+}
+
+function executionFailureResponse(error: SessionError.Error) {
+  const formatted = openAIExecutionError(error)
+  return failureResponse(
+    formatted.status,
+    formatted.message,
+    null,
+    formatted.code,
+    formatted.type,
+    formatted.headers,
+  )
+}
+
+function openAIExecutionError(error: SessionError.Error) {
+  const quota =
+    error.type === "provider.free-limit" ||
+    error.type === "provider.go-limit" ||
+    error.type === "provider.budget-limit" ||
+    error.type === "provider.model-budget-limit" ||
+    error.type === "provider.quota"
+  const rateLimit = error.type === "provider.rate-limit"
+  const status = quota || rateLimit ? 429 : error.type === "provider.timeout" ? 504 : 502
+  return {
+    status,
+    message: error.message,
+    type: quota || rateLimit ? "rate_limit_error" : "server_error",
+    code: quota ? "insufficient_quota" : rateLimit ? "rate_limit_exceeded" : status === 504 ? "timeout" : "upstream_error",
+    headers:
+      (quota || rateLimit) && error.retryAfterMs !== undefined
+        ? { "retry-after": String(Math.ceil(error.retryAfterMs / 1000)) }
+        : undefined,
+  }
 }
 
 function requestError(message: string, status = 400, param: string | null = null, code?: string) {

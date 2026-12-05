@@ -100,6 +100,36 @@ it.live("emits a dedicated trailing usage chunk when requested", () =>
   15_000,
 )
 
+it.live("formats provider quota failures as OpenAI rate-limit errors", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const limitedRequest = {
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-free-usage-limit" }],
+    }
+
+    const response = yield* fixture.request(limitedRequest)
+    expect(response.status).toBe(429)
+    expect(response.headers.get("retry-after")).toBe("3600")
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      error: {
+        message:
+          "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+        type: "rate_limit_error",
+        param: null,
+        code: "insufficient_quota",
+      },
+    })
+
+    const streamed = yield* fixture.request({ ...limitedRequest, stream: true })
+    expect(streamed.status).toBe(200)
+    const body = yield* Effect.promise(() => streamed.text())
+    expect(body).toContain('"type":"rate_limit_error","param":null,"code":"insufficient_quota"')
+    expect(body).not.toContain("data: [DONE]")
+  }),
+  15_000,
+)
+
 it.live("validates and applies supported Chat Completions generation parameters", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture
@@ -391,6 +421,14 @@ const completionFixture = Effect.gen(function* () {
       const request = input instanceof Request ? input : new Request(input, init)
       const requestBody = await request.clone().json()
       requests.push(requestBody)
+      if (JSON.stringify(requestBody).includes("trigger-free-usage-limit"))
+        return new Response(
+          JSON.stringify({
+            type: "error",
+            error: { type: "FreeUsageLimitError", message: "Rate limit exceeded. Please try again later." },
+          }),
+          { status: 429, headers: { "content-type": "application/json", "retry-after": "3600" } },
+        )
       const hasTools =
         typeof requestBody === "object" &&
         requestBody !== null &&
