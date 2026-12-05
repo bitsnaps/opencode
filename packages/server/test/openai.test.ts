@@ -130,6 +130,39 @@ it.live("formats provider quota failures as OpenAI rate-limit errors", () =>
   15_000,
 )
 
+it.live("retries a free-model quota failure on the next free model", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture
+    const request = {
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-free-model-fallback" }],
+    }
+
+    const response = yield* fixture.request(request)
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      model: "fixture/chat-free",
+      choices: [{ message: { content: "Hello" } }],
+    })
+
+    const streamed = yield* fixture.request({ ...request, stream: true })
+    expect(streamed.status).toBe(200)
+    const body = yield* Effect.promise(() => streamed.text())
+    expect(body).toContain('"model":"fixture/chat-free"')
+    expect(body).toContain('"delta":{"content":"Hello"}')
+    expect(body).not.toContain("rate_limit_error")
+    expect(body).toEndWith("data: [DONE]\n\n")
+    const models = fixture.requests
+      .filter((request) => JSON.stringify(request).includes("trigger-free-model-fallback"))
+      .map((request) =>
+        typeof request === "object" && request !== null && "model" in request ? request.model : undefined,
+      )
+    expect(models).toContain("chat")
+    expect(models).toContain("chat-free")
+  }),
+  15_000,
+)
+
 it.live("validates and applies supported Chat Completions generation parameters", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture
@@ -412,7 +445,7 @@ const completionFixture = Effect.gen(function* () {
           fixture: {
             package: "@opencode/ai/providers/openai-compatible",
             settings: { baseURL: "http://provider.test/v1", apiKey: "fixture-key" },
-            models: { chat: {} },
+            models: { chat: {}, "chat-free": {} },
           },
         },
       }),
@@ -421,7 +454,14 @@ const completionFixture = Effect.gen(function* () {
       const request = input instanceof Request ? input : new Request(input, init)
       const requestBody = await request.clone().json()
       requests.push(requestBody)
-      if (JSON.stringify(requestBody).includes("trigger-free-usage-limit"))
+      const requestText = JSON.stringify(requestBody)
+      if (
+        typeof requestBody === "object" &&
+        requestBody !== null &&
+        "model" in requestBody &&
+        (requestText.includes("trigger-free-usage-limit") ||
+          (requestBody.model === "chat" && requestText.includes("trigger-free-model-fallback")))
+      )
         return new Response(
           JSON.stringify({
             type: "error",

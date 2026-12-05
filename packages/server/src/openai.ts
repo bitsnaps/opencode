@@ -236,10 +236,11 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         const location = requestRef(request)
         const locationLayer = locations.get(location)
         const locationContext = yield* Layer.build(locationLayer)
-        const selected = yield* Effect.gen(function* () {
+        const available = yield* Effect.gen(function* () {
           const models = yield* Model.Service
-          return (yield* models.available()).find((model) => `${model.providerID}/${model.id}` === body.model)
+          return yield* models.available()
         }).pipe(Effect.provideContext(locationContext))
+        const selected = available.find((model) => `${model.providerID}/${model.id}` === body.model)
         if (!selected)
           return yield* failureResponse(
             404,
@@ -295,6 +296,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               ? body.function_call
               : { type: "function" as const, function: { name: body.function_call.name } })
         const ref = { id: selected.id, providerID: selected.providerID }
+        const fallbacks = freeFallbackModels(available, selected)
         const session = yield* sessions.create({ location, model: ref })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
         const outputFormat =
@@ -303,20 +305,21 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             : body.response_format?.type === "json_schema"
               ? `Return JSON matching this schema and no surrounding prose:\n${JSON.stringify(body.response_format.json_schema.schema ?? {})}`
               : undefined
-        if (system.length || outputFormat) {
+        const instructionValue = [
+          system.length
+            ? `System and developer instructions from the client (apply them to this response):\n${system
+                .map((message) => `${message.role}:\n${contentText(message.content)}`)
+                .join("\n\n")}`
+            : undefined,
+          outputFormat,
+        ]
+          .filter((entry) => entry !== undefined)
+          .join("\n\n")
+        if (instructionValue) {
           yield* instructions.put({
             sessionID: session.id,
             key: InstructionEntry.Key.make("openai-instructions"),
-            value: [
-              system.length
-                ? `System and developer instructions from the client (apply them to this response):\n${system
-                    .map((message) => `${message.role}:\n${contentText(message.content)}`)
-                    .join("\n\n")}`
-                : undefined,
-              outputFormat,
-            ]
-              .filter((entry) => entry !== undefined)
-              .join("\n\n"),
+            value: instructionValue,
           })
         }
         const conversation = body.messages.filter((message) => message.role !== "system" && message.role !== "developer")
@@ -342,51 +345,76 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               }
             : undefined
         const toolNames = new Set(functions.map((tool) => tool.name))
-        const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
-        yield* sessions
-          .prompt({
-            sessionID: session.id,
-            text: prompt,
-            metadata: {
-              openaiCompatible: {
-                maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
-                reasoningEffort: body.reasoning_effort ?? body.reasoning?.effort ?? undefined,
-                temperature: body.temperature ?? undefined,
-                topP: body.top_p ?? undefined,
-                frequencyPenalty: body.frequency_penalty ?? undefined,
-                presencePenalty: body.presence_penalty ?? undefined,
-                seed: body.seed ?? undefined,
-                stop: body.stop == null ? undefined : Array.isArray(body.stop) ? body.stop : [body.stop],
-                textVerbosity: body.verbosity ?? undefined,
-                serviceTier: body.service_tier ?? undefined,
-                responseFormat: body.response_format ?? undefined,
-                tools: functions.map((tool) => ({
-                  name: tool.name,
-                  description: tool.description ?? "",
-                  inputSchema: tool.parameters ?? { type: "object", properties: {} },
-                })),
-                toolChoice,
-              },
+        const promptInput = {
+          text: prompt,
+          metadata: {
+            openaiCompatible: {
+              maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
+              reasoningEffort: body.reasoning_effort ?? body.reasoning?.effort ?? undefined,
+              temperature: body.temperature ?? undefined,
+              topP: body.top_p ?? undefined,
+              frequencyPenalty: body.frequency_penalty ?? undefined,
+              presencePenalty: body.presence_penalty ?? undefined,
+              seed: body.seed ?? undefined,
+              stop: body.stop == null ? undefined : Array.isArray(body.stop) ? body.stop : [body.stop],
+              textVerbosity: body.verbosity ?? undefined,
+              serviceTier: body.service_tier ?? undefined,
+              responseFormat: body.response_format ?? undefined,
+              tools: functions.map((tool) => ({
+                name: tool.name,
+                description: tool.description ?? "",
+                inputSchema: tool.parameters ?? { type: "object", properties: {} },
+              })),
+              toolChoice,
             },
-          })
-          .pipe(Effect.provideContext(locationContext))
+          },
+        }
+        const startFallback = (model: Model.Info) =>
+          Effect.gen(function* () {
+            const fallback = yield* sessions.create({
+              location,
+              model: { id: model.id, providerID: model.providerID },
+            })
+            if (instructionValue)
+              yield* instructions.put({
+                sessionID: fallback.id,
+                key: InstructionEntry.Key.make("openai-instructions"),
+                value: instructionValue,
+              })
+            yield* sessions.prompt({ ...promptInput, sessionID: fallback.id })
+            return fallback.id
+          }).pipe(Effect.provideContext(locationContext))
+        const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
+        yield* sessions.prompt({ ...promptInput, sessionID: session.id }).pipe(Effect.provideContext(locationContext))
         const id = `chatcmpl-${crypto.randomUUID()}`
         const created = Math.floor((yield* Clock.currentTimeMillis) / 1000)
         if (body.stream) {
           const completed = yield* Ref.make(false)
           const finish = yield* Ref.make<string | undefined>(undefined)
           const tokens = yield* Ref.make(emptyUsage())
+          const roleSent = yield* Ref.make(false)
+          const outputSent = yield* Ref.make(false)
+          const activeSessionID = yield* Ref.make(session.id)
+          const nextAttempt = yield* Ref.make<
+            { model: Model.Info; sessionID: Session.ID; fallbacks: ReadonlyArray<Model.Info> } | undefined
+          >(undefined)
           const context = Context.merge(yield* Effect.context(), locationContext)
           return streamResponse({
             pull,
             sessionID: session.id,
             id,
             created,
-            model: body.model,
+            model: selected,
+            fallbacks,
+            startFallback,
             sessions,
             completed,
+            activeSessionID,
             finish,
             tokens,
+            roleSent,
+            outputSent,
+            nextAttempt,
             calls: yield* Ref.make<Array<FunctionCall>>([]),
             toolNames,
             legacyFunctions,
@@ -395,60 +423,77 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             context,
           })
         }
-        const result = yield* collect(pull, session.id, toolNames).pipe(
-          Effect.provideContext(locationContext),
-          Effect.onInterrupt(() =>
-            sessions.interrupt(session.id).pipe(Effect.provideContext(locationContext), Effect.asVoid),
-          ),
-          Effect.timeoutOption(CompletionTimeout),
-        )
-        if (result._tag === "None") {
-          yield* sessions.interrupt(session.id).pipe(Effect.provideContext(locationContext))
-          return yield* failureResponse(504, "The request timed out while waiting for OpenCode execution.")
-        }
-        if (result.value.terminal?.type === SessionEvent.Execution.Failed.type)
-          return yield* executionFailureResponse(result.value.terminal.data.error)
-        if (result.value.terminal?.type === SessionEvent.Execution.Interrupted.type)
-          return yield* failureResponse(502, "OpenCode execution was interrupted.")
-        const usage = openAIUsage(result.value.tokens)
-        return HttpServerResponse.jsonUnsafe({
-          id,
-          object: "chat.completion",
-          created,
-          model: body.model,
-          choices: [
-            {
-              index: 0,
-              message: {
-                role: "assistant",
-                content: result.value.text || (result.value.calls.length > 0 ? null : ""),
-                ...(result.value.calls.length > 0 && legacyFunctions
-                  ? {
-                      function_call: {
-                        name: result.value.calls[0].name,
-                        arguments: result.value.calls[0].arguments,
-                      },
-                    }
-                  : result.value.calls.length > 0
-                  ? {
-                      tool_calls: result.value.calls.map((call) => ({
-                        id: call.id,
-                        type: "function",
-                        function: { name: call.name, arguments: call.arguments },
-                      })),
-                    }
-                  : {}),
+        let currentSessionID = session.id
+        let currentModel = selected
+        let remaining = fallbacks
+        while (true) {
+          const result = yield* collect(pull, currentSessionID, toolNames).pipe(
+            Effect.provideContext(locationContext),
+            Effect.onInterrupt(() =>
+              sessions.interrupt(currentSessionID).pipe(Effect.provideContext(locationContext), Effect.asVoid),
+            ),
+            Effect.timeoutOption(CompletionTimeout),
+          )
+          if (result._tag === "None") {
+            yield* sessions.interrupt(currentSessionID).pipe(Effect.provideContext(locationContext))
+            return yield* failureResponse(504, "The request timed out while waiting for OpenCode execution.")
+          }
+          const terminal = result.value.terminal
+          const error = terminal?.type === SessionEvent.Execution.Failed.type ? terminal.data.error : undefined
+          if (
+            error?.type === "provider.free-limit" &&
+            result.value.text.length === 0 &&
+            result.value.calls.length === 0 &&
+            remaining[0]
+          ) {
+            currentModel = remaining[0]
+            remaining = remaining.slice(1)
+            currentSessionID = yield* startFallback(currentModel)
+            continue
+          }
+          if (error) return yield* executionFailureResponse(error)
+          if (terminal?.type === SessionEvent.Execution.Interrupted.type)
+            return yield* failureResponse(502, "OpenCode execution was interrupted.")
+          const usage = openAIUsage(result.value.tokens)
+          return HttpServerResponse.jsonUnsafe({
+            id,
+            object: "chat.completion",
+            created,
+            model: modelName(currentModel),
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: result.value.text || (result.value.calls.length > 0 ? null : ""),
+                  ...(result.value.calls.length > 0 && legacyFunctions
+                    ? {
+                        function_call: {
+                          name: result.value.calls[0].name,
+                          arguments: result.value.calls[0].arguments,
+                        },
+                      }
+                    : result.value.calls.length > 0
+                    ? {
+                        tool_calls: result.value.calls.map((call) => ({
+                          id: call.id,
+                          type: "function",
+                          function: { name: call.name, arguments: call.arguments },
+                        })),
+                      }
+                    : {}),
+                },
+                finish_reason:
+                  result.value.calls.length > 0
+                    ? legacyFunctions
+                      ? "function_call"
+                      : "tool_calls"
+                    : finishReason(result.value.finish),
               },
-              finish_reason:
-                result.value.calls.length > 0
-                  ? legacyFunctions
-                    ? "function_call"
-                    : "tool_calls"
-                  : finishReason(result.value.finish),
-            },
-          ],
-          ...(usage ? { usage } : {}),
-        })
+            ],
+            ...(usage ? { usage } : {}),
+          })
+        }
       }),
     ),
     Effect.catch((error) => failure(error)),
@@ -506,11 +551,17 @@ function streamResponse<R>(input: {
   sessionID: Session.ID
   id: string
   created: number
-  model: string
+  model: Model.Info
+  fallbacks: ReadonlyArray<Model.Info>
+  startFallback: (model: Model.Info) => Effect.Effect<void, unknown, R>
   sessions: Session.Interface
   completed: Ref.Ref<boolean>
+  activeSessionID: Ref.Ref<Session.ID>
   finish: Ref.Ref<string | undefined>
   tokens: Ref.Ref<TokenUsage.Info>
+  roleSent: Ref.Ref<boolean>
+  outputSent: Ref.Ref<boolean>
+  nextAttempt: Ref.Ref<{ model: Model.Info; sessionID: Session.ID; fallbacks: ReadonlyArray<Model.Info> } | undefined>
   calls: Ref.Ref<Array<FunctionCall>>
   toolNames: ReadonlySet<string>
   legacyFunctions: boolean
@@ -518,98 +569,153 @@ function streamResponse<R>(input: {
   callNames: Ref.Ref<ReadonlyMap<string, string>>
   context: Context.Context<R>
 }) {
-  const encode = (delta: unknown, reason: string | null, usage?: ReturnType<typeof openAIUsage>) =>
+  const encode = (model: Model.Info, delta: unknown, reason: string | null, usage?: ReturnType<typeof openAIUsage>) =>
     `data: ${JSON.stringify({
       id: input.id,
       object: "chat.completion.chunk",
       created: input.created,
-      model: input.model,
+      model: modelName(model),
       choices: [{ index: 0, delta, finish_reason: reason }],
       ...(usage !== undefined ? { usage } : input.includeUsage ? { usage: null } : {}),
     })}\n\n`
-  const encodeUsage = (usage: ReturnType<typeof openAIUsage>) =>
+  const encodeUsage = (model: Model.Info, usage: ReturnType<typeof openAIUsage>) =>
     `data: ${JSON.stringify({
       id: input.id,
       object: "chat.completion.chunk",
       created: input.created,
-      model: input.model,
+      model: modelName(model),
       choices: [],
       usage,
     })}\n\n`
-  const events = Stream.fromPull(Effect.succeed(input.pull)).pipe(
-    Stream.filter((event) => event.data.sessionID === input.sessionID),
-    Stream.takeUntil(isTerminal),
-    Stream.mapEffect((event) =>
-      Effect.gen(function* () {
-        if (event.type === SessionEvent.Text.Delta.type) return encode({ content: event.data.delta }, null)
-        if (event.type === SessionEvent.Step.Ended.type) {
-          yield* Ref.set(input.finish, event.data.finish)
-          yield* Ref.update(input.tokens, (tokens) => addUsage(tokens, event.data.tokens))
-          return ""
-        }
-        if (event.type === SessionEvent.Tool.Input.Started.type) {
-          const names = yield* Ref.get(input.callNames)
-          yield* Ref.set(input.callNames, new Map(names).set(event.data.id, event.data.name))
-          return ""
-        }
-        if (event.type === SessionEvent.Tool.Called.type) {
-          const name = (yield* Ref.get(input.callNames)).get(event.data.id)
-          if (!event.data.executed || !name || !input.toolNames.has(name)) return ""
-          const call = {
-            id: event.data.id,
-            name,
-            arguments: JSON.stringify(event.data.input),
+  const role = (model: Model.Info) =>
+    Effect.gen(function* () {
+      if (yield* Ref.get(input.roleSent)) return ""
+      yield* Ref.set(input.roleSent, true)
+      return encode(model, { role: "assistant" }, null)
+    })
+  const events = (
+    model: Model.Info,
+    pull: EventPull,
+    sessionID: Session.ID,
+    fallbacks: ReadonlyArray<Model.Info>,
+  ): Stream.Stream<string, unknown, R> =>
+    Stream.fromPull(Effect.succeed(pull)).pipe(
+      Stream.filter((event) => event.data.sessionID === sessionID),
+      Stream.takeUntil(isTerminal),
+      Stream.mapEffect((event) =>
+        Effect.gen(function* () {
+          if (event.type === SessionEvent.Text.Delta.type) {
+            if (!event.data.delta) return ""
+            yield* Ref.set(input.outputSent, true)
+            return (yield* role(model)) + encode(model, { content: event.data.delta }, null)
           }
-          const calls = yield* Ref.get(input.calls)
-          yield* Ref.set(input.calls, [...calls, call])
-          return input.legacyFunctions
-            ? encode({ function_call: { name: call.name, arguments: call.arguments } }, null)
-            : encode(
-                {
-                  tool_calls: [
+          if (event.type === SessionEvent.Step.Ended.type) {
+            yield* Ref.set(input.finish, event.data.finish)
+            yield* Ref.update(input.tokens, (tokens) => addUsage(tokens, event.data.tokens))
+            return ""
+          }
+          if (event.type === SessionEvent.Tool.Input.Started.type) {
+            const names = yield* Ref.get(input.callNames)
+            yield* Ref.set(input.callNames, new Map(names).set(event.data.id, event.data.name))
+            return ""
+          }
+          if (event.type === SessionEvent.Tool.Called.type) {
+            const name = (yield* Ref.get(input.callNames)).get(event.data.id)
+            if (!event.data.executed || !name || !input.toolNames.has(name)) return ""
+            yield* Ref.set(input.outputSent, true)
+            const call = {
+              id: event.data.id,
+              name,
+              arguments: JSON.stringify(event.data.input),
+            }
+            const calls = yield* Ref.get(input.calls)
+            yield* Ref.set(input.calls, [...calls, call])
+            return (
+              (yield* role(model)) +
+              (input.legacyFunctions
+                ? encode(model, { function_call: { name: call.name, arguments: call.arguments } }, null)
+                : encode(
+                    model,
                     {
-                      index: calls.length,
-                      id: call.id,
-                      type: "function",
-                      function: { name: call.name, arguments: call.arguments },
+                      tool_calls: [
+                        {
+                          index: calls.length,
+                          id: call.id,
+                          type: "function",
+                          function: { name: call.name, arguments: call.arguments },
+                        },
+                      ],
                     },
-                  ],
-                },
-                null,
-              )
-        }
-        if (event.type === SessionEvent.Execution.Succeeded.type) {
+                    null,
+                  ))
+            )
+          }
+          if (event.type === SessionEvent.Execution.Succeeded.type) {
+            yield* Ref.set(input.completed, true)
+            const usage = openAIUsage(yield* Ref.get(input.tokens))
+            return (
+              (yield* role(model)) +
+              encode(
+                model,
+                {},
+                (yield* Ref.get(input.calls)).length > 0
+                  ? input.legacyFunctions
+                    ? "function_call"
+                    : "tool_calls"
+                  : finishReason(yield* Ref.get(input.finish)),
+              ) +
+              (input.includeUsage ? encodeUsage(model, usage) : "") +
+              "data: [DONE]\n\n"
+            )
+          }
+          if (
+            event.type === SessionEvent.Execution.Failed.type &&
+            event.data.error.type === "provider.free-limit" &&
+            !(yield* Ref.get(input.outputSent)) &&
+            fallbacks[0]
+          ) {
+            const fallback = fallbacks[0]
+            const fallbackSessionID = yield* input.startFallback(fallback)
+            yield* Ref.set(input.activeSessionID, fallbackSessionID)
+            yield* Ref.set(input.finish, undefined)
+            yield* Ref.set(input.tokens, emptyUsage())
+            yield* Ref.set(input.calls, [])
+            yield* Ref.set(input.callNames, new Map())
+            yield* Ref.set(input.nextAttempt, {
+              model: fallback,
+              sessionID: fallbackSessionID,
+              fallbacks: fallbacks.slice(1),
+            })
+            return ""
+          }
           yield* Ref.set(input.completed, true)
-          const usage = openAIUsage(yield* Ref.get(input.tokens))
-          return (
-            encode(
-              {},
-              (yield* Ref.get(input.calls)).length > 0
-                ? input.legacyFunctions
-                  ? "function_call"
-                  : "tool_calls"
-                : finishReason(yield* Ref.get(input.finish)),
-            ) +
-            (input.includeUsage ? encodeUsage(usage) : "") +
-            "data: [DONE]\n\n"
-          )
-        }
-        yield* Ref.set(input.completed, true)
-        const error =
-          event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined
-        return `data: ${JSON.stringify({
-          error: error
-            ? { message: error.message, type: error.type, param: null, code: error.code }
-            : {
-                message: "OpenCode execution was interrupted.",
-                type: "server_error",
-                param: null,
-                code: "upstream_error",
-              },
-        })}\n\n`
-      }),
-    ),
-    Stream.filter((chunk) => chunk !== ""),
+          const error =
+            event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined
+          return `data: ${JSON.stringify({
+            error: error
+              ? { message: error.message, type: error.type, param: null, code: error.code }
+              : {
+                  message: "OpenCode execution was interrupted.",
+                  type: "server_error",
+                  param: null,
+                  code: "upstream_error",
+                },
+          })}\n\n`
+        }),
+      ),
+      Stream.filter((chunk) => chunk !== ""),
+      Stream.concat(
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const next = yield* Ref.get(input.nextAttempt)
+            if (!next) return Stream.empty
+            yield* Ref.set(input.nextAttempt, undefined)
+            return events(next.model, input.pull, next.sessionID, next.fallbacks)
+          }),
+        ),
+      ),
+    )
+  const body = events(input.model, input.pull, input.sessionID, input.fallbacks).pipe(
     Stream.timeoutOrElse({
       duration: CompletionTimeout,
       orElse: () =>
@@ -621,19 +727,19 @@ function streamResponse<R>(input: {
     }),
     Stream.ensuring(
       Effect.gen(function* () {
-        if (!(yield* Ref.get(input.completed)))
+        if (!(yield* Ref.get(input.completed))) {
+          const sessionID = yield* Ref.get(input.activeSessionID)
           yield* input.sessions
-            .interrupt(input.sessionID)
+            .interrupt(sessionID)
             .pipe(
               Effect.provideContext(input.context),
               Effect.catch((error) =>
                 Effect.logWarning("Could not interrupt disconnected OpenAI-compatible request", { error }),
               ),
             )
+        }
       }),
     ),
-  )
-  const body = Stream.concat(Stream.make(encode({ role: "assistant" }, null)), events).pipe(
     Stream.provideContext(input.context),
     Stream.encodeText,
   )
@@ -710,6 +816,22 @@ function openAIUsage(tokens: TokenUsage.Info) {
     prompt_tokens_details: { cached_tokens: tokens.cache.read + tokens.cache.write },
     completion_tokens_details: { reasoning_tokens: tokens.reasoning },
   }
+}
+
+function freeFallbackModels(available: ReadonlyArray<Model.Info>, selected: Model.Info) {
+  if (selected.cost.some((cost) => cost.input > 0)) return []
+  const index = available.findIndex((model) => model.providerID === selected.providerID && model.id === selected.id)
+  return [...available.slice(index + 1), ...available.slice(0, index)].filter(
+    (model) =>
+      model.providerID === selected.providerID &&
+      model.id !== selected.id &&
+      model.cost.every((cost) => cost.input <= 0) &&
+      Model.supportsText(model),
+  )
+}
+
+function modelName(model: Model.Info) {
+  return `${model.providerID}/${model.id}`
 }
 
 function emptyUsage(): TokenUsage.Info {
