@@ -553,7 +553,7 @@ function streamResponse<R>(input: {
   created: number
   model: Model.Info
   fallbacks: ReadonlyArray<Model.Info>
-  startFallback: (model: Model.Info) => Effect.Effect<void, unknown, R>
+  startFallback: (model: Model.Info) => Effect.Effect<Session.ID, unknown, R>
   sessions: Session.Interface
   completed: Ref.Ref<boolean>
   activeSessionID: Ref.Ref<Session.ID>
