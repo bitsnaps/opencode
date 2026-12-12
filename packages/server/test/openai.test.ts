@@ -130,35 +130,32 @@ it.live("formats provider quota failures as OpenAI rate-limit errors", () =>
   15_000,
 )
 
-it.live("retries a free-model quota failure on the next free model", () =>
+it.live("returns a free-model quota failure without trying fallback models", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture()
     const request = {
       model: "fixture/chat",
       messages: [{ role: "user", content: "trigger-free-model-fallback" }],
+      debug: true,
     }
 
     const response = yield* fixture.request(request)
-    expect(response.status).toBe(200)
-    expect(yield* Effect.promise(() => response.json())).toMatchObject({
-      model: "fixture/chat-free",
-      choices: [{ message: { content: "Hello" } }],
+    expect(response.status).toBe(429)
+    const result = yield* Effect.promise(() => response.json())
+    expect(result.error.code).toBe("insufficient_quota")
+    expect(result.error.debug.attempts).toHaveLength(1)
+    expect(result.error.debug.attempts[0]).toMatchObject({
+      model: "fixture/chat",
+      outcome: "failed",
+      error: { type: "provider.free-limit", status: 429 },
     })
 
     const streamed = yield* fixture.request({ ...request, stream: true })
     expect(streamed.status).toBe(200)
     const body = yield* Effect.promise(() => streamed.text())
-    expect(body).toContain('"model":"fixture/chat-free"')
-    expect(body).toContain('"delta":{"content":"Hello"}')
-    expect(body).not.toContain("rate_limit_error")
-    expect(body).toEndWith("data: [DONE]\n\n")
-    const models = fixture.requests
-      .filter((request) => JSON.stringify(request).includes("trigger-free-model-fallback"))
-      .map((request) =>
-        typeof request === "object" && request !== null && "model" in request ? request.model : undefined,
-      )
-    expect(models).toContain("chat")
-    expect(models).toContain("chat-free")
+    expect(body).toContain('"type":"rate_limit_error","param":null,"code":"insufficient_quota"')
+    expect(body).not.toContain('"content":"Hello"')
+    expect(body).not.toContain("data: [DONE]")
   }),
   15_000,
 )

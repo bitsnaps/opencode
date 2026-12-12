@@ -953,8 +953,9 @@ function freeFallbackModels(available: ReadonlyArray<Model.Info>, selected: Mode
   )
 }
 
+// Only per-model failures retry on a fallback: a free-limit refusal covers the shared free pool, so trying
+// the next free model only burns more quota and delays the 429.
 function retryableFreeModelError(error: SessionError.Error, model: Model.Info) {
-  if (error.type === "provider.free-limit") return model.cost.every((cost) => cost.input <= 0)
   if (model.cost.some((cost) => cost.input > 0)) return false
   if (error.type === "provider.no-route") return /^Model unavailable: opencode\//i.test(error.message)
   return (
