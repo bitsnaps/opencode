@@ -155,7 +155,12 @@ $ OPENCODE_PASSWORD="a-long-secret" opencode serve --port 4096 --openai-compatib
 ```
 
 List the models available to the server's current location, then use an exact
-`provider/model` ID in a chat request.
+`provider/model` ID in a chat request. By default the location is the directory
+the server was started from. Pass `?location[directory]=/absolute/path` or the
+`x-opencode-directory` header to use a different project; the directory must
+already exist, otherwise requests fail with a `location_not_found` error. Add
+`"debug": true` to a chat request to include the resolved location, available
+models, fallbacks, and attempts in error responses.
 
 ```bash
 $ curl http://127.0.0.1:4096/v1/models \
@@ -173,9 +178,11 @@ $ curl http://127.0.0.1:4096/v1/chat/completions \
 ```
 
 The adapter supports text messages with `system`, `developer`, `user`, and
-`assistant` roles, plus `stream: true` Server-Sent Events. It rejects unsupported
-fields, multimodal content, tool definitions, and sampling options rather than
-silently ignoring them. This is not a proxy to an upstream OpenAI endpoint.
+`assistant` roles, function tools (`tools`, legacy `functions`, and `tool_choice`),
+generation options such as `temperature`, `top_p`, penalties, `seed`, `stop`,
+`max_tokens`, `reasoning_effort`, and `response_format`, plus `stream: true`
+Server-Sent Events. It rejects unsupported fields and multimodal content rather
+than silently ignoring them. This is not a proxy to an upstream OpenAI endpoint.
 
 Each request creates a durable OpenCode session and includes the supplied
 conversation context. Sessions remain in normal history; later requests do not

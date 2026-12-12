@@ -45,7 +45,7 @@ it.live("uses bearer server auth and lists available models", () =>
 
 it.live("ignores future Chat Completions fields by default", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const response = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
@@ -73,7 +73,7 @@ it.live("ignores future Chat Completions fields by default", () =>
 
 it.live("emits a dedicated trailing usage chunk when requested", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const response = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "Say hello" }],
@@ -102,7 +102,7 @@ it.live("emits a dedicated trailing usage chunk when requested", () =>
 
 it.live("formats provider quota failures as OpenAI rate-limit errors", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const limitedRequest = {
       model: "fixture/chat",
       messages: [{ role: "user", content: "trigger-free-usage-limit" }],
@@ -132,7 +132,7 @@ it.live("formats provider quota failures as OpenAI rate-limit errors", () =>
 
 it.live("retries a free-model quota failure on the next free model", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const request = {
       model: "fixture/chat",
       messages: [{ role: "user", content: "trigger-free-model-fallback" }],
@@ -165,7 +165,7 @@ it.live("retries a free-model quota failure on the next free model", () =>
 
 it.live("retries an unavailable model and returns opt-in diagnostics when all free models fail", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const retried = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "trigger-model-unavailable" }],
@@ -204,7 +204,7 @@ it.live("retries an unavailable model and returns opt-in diagnostics when all fr
 
 it.live("validates and applies supported Chat Completions generation parameters", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const invalid = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "Say hello" }],
@@ -286,7 +286,7 @@ it.live("validates and applies supported Chat Completions generation parameters"
 
 it.live("returns a non-streaming completion from a fresh OpenCode session", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const response = yield* fixture.request({
       model: "fixture/chat",
       messages: [
@@ -322,7 +322,7 @@ it.live("returns a non-streaming completion from a fresh OpenCode session", () =
 
 it.live("streams completion chunks through the session event stream", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const response = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "Say hello" }],
@@ -343,7 +343,7 @@ it.live("streams completion chunks through the session event stream", () =>
 
 it.live("returns OpenAI function calls and accepts tool-result history", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const tools = [
       {
         type: "function",
@@ -452,7 +452,7 @@ it.live("returns OpenAI function calls and accepts tool-result history", () =>
 
 it.live("streams OpenAI function calls as tool-call deltas", () =>
   Effect.gen(function* () {
-    const fixture = yield* completionFixture
+    const fixture = yield* completionFixture()
     const response = yield* fixture.request({
       model: "fixture/chat",
       messages: [{ role: "user", content: "Weather in Paris?" }],
@@ -470,7 +470,83 @@ it.live("streams OpenAI function calls as tool-call deltas", () =>
   15_000,
 )
 
-const completionFixture = Effect.gen(function* () {
+it.live("returns a location error for a missing directory", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped("opencode-openai-missing-")
+    const missing = `${tmp.path}/does-not-exist`
+    const handler = yield* ServerFetch.make({ ...options, openaiCompatible: true })
+    const completions = new URL("http://opencode.local/v1/chat/completions")
+    completions.searchParams.set("location[directory]", missing)
+    const response = yield* Effect.promise(() =>
+      handler(
+        new Request(completions, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "opencode/big-pickle",
+            messages: [{ role: "user", content: "hello" }],
+            debug: true,
+          }),
+        }),
+      ),
+    )
+    expect(response.status).toBe(404)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      error: {
+        code: "location_not_found",
+        param: "location",
+        debug: { requested_model: "opencode/big-pickle", location_directory: missing },
+      },
+    })
+    const models = new URL("http://opencode.local/v1/models")
+    models.searchParams.set("location[directory]", missing)
+    const listed = yield* Effect.promise(() => handler(new Request(models)))
+    expect(listed.status).toBe(404)
+    expect(yield* Effect.promise(() => listed.json())).toMatchObject({ error: { code: "location_not_found" } })
+  }),
+  15_000,
+)
+
+it.live("includes available models in debug output for an unknown model", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const response = yield* fixture.request({
+      model: "fixture/nope",
+      messages: [{ role: "user", content: "hello" }],
+      debug: true,
+    })
+    expect(response.status).toBe(404)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      error: {
+        code: "model_not_found",
+        debug: {
+          requested_model: "fixture/nope",
+          available_models: expect.arrayContaining(["fixture/chat"]),
+        },
+      },
+    })
+  }),
+  15_000,
+)
+
+it.live("serves a cold first request without a prior plugin wait", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture(false)
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "hello" }],
+    })
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      model: "fixture/chat",
+      choices: [{ message: { content: "Hello" } }],
+    })
+  }),
+  15_000,
+)
+
+const completionFixture = (loaded = true) =>
+  Effect.gen(function* () {
   const tmp = yield* tmpdirScoped("opencode-openai-api-")
   const requests: unknown[] = []
   const server = yield* serveRoutes({
@@ -591,7 +667,7 @@ const completionFixture = Effect.gen(function* () {
       )
     },
   })
-  yield* server.pluginsLoaded(tmp.path)
+  if (loaded) yield* server.pluginsLoaded(tmp.path)
   return {
     requests,
     request: (body: unknown) => {

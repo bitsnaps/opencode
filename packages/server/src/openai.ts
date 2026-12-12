@@ -1,6 +1,8 @@
 import { Bus } from "@opencode/core/bus"
+import { FileSystem } from "@opencode/core/filesystem"
 import { LocationServiceMap } from "@opencode/core/location-services"
 import { Model } from "@opencode/core/model"
+import { Plugin } from "@opencode/core/plugin"
 import { Session } from "@opencode/core/session"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { SessionEvent } from "@opencode/core/session/event"
@@ -219,6 +221,7 @@ function models(request: HttpServerRequest.HttpServerRequest) {
       Effect.gen(function* () {
         const locations = yield* LocationServiceMap.Service
         const locationContext = yield* Layer.build(locations.get(requestRef(request)))
+        yield* Plugin.awaitActivation.pipe(Effect.provideContext(locationContext))
         const available = yield* Effect.gen(function* () {
           const models = yield* Model.Service
           return yield* models.available()
@@ -234,15 +237,16 @@ function models(request: HttpServerRequest.HttpServerRequest) {
         })
       }),
     ),
-    Effect.catch((error) => failure(error)),
+    Effect.catch((error) => locationFailure(error) ?? failure(error)),
   )
 }
 
 function completion(request: HttpServerRequest.HttpServerRequest) {
   return authorize(request).pipe(
     Effect.flatMap(() => parseBody(request)),
-    Effect.flatMap((body) =>
-      Effect.gen(function* () {
+    Effect.flatMap((body) => {
+      const capturedDebug: { value: OpenAIDebug | undefined } = { value: undefined }
+      return Effect.gen(function* () {
         const locations = yield* LocationServiceMap.Service
         const sessions = yield* Session.Service
         const instructions = yield* InstructionEntry.Service
@@ -250,18 +254,32 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         const location = requestRef(request)
         const locationLayer = locations.get(location)
         const locationContext = yield* Layer.build(locationLayer)
+        yield* Plugin.awaitActivation.pipe(Effect.provideContext(locationContext))
         const available = yield* Effect.gen(function* () {
           const models = yield* Model.Service
           return yield* models.available()
         }).pipe(Effect.provideContext(locationContext))
         const selected = available.find((model) => `${model.providerID}/${model.id}` === body.model)
-        if (!selected)
+        if (!selected) {
+          const modelDebug: OpenAIDebug | undefined = body.debug
+            ? {
+                requested_model: body.model,
+                location_directory: location.directory,
+                available_models: available.map(modelName),
+                fallback_models: [],
+                attempts: [],
+              }
+            : undefined
           return yield* failureResponse(
             404,
             `Unknown model "${body.model}". Use an exact model ID from GET /v1/models.`,
             "model",
             "model_not_found",
+            undefined,
+            undefined,
+            modelDebug,
           )
+        }
         if (body.messages.length === 0)
           return yield* failureResponse(400, 'The "messages" field must contain at least one message.')
         const latest = body.messages.at(-1)
@@ -320,6 +338,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               attempts: [] as Array<OpenAIDebugAttempt>,
             }
           : undefined
+        capturedDebug.value = debug
         const session = yield* sessions.create({ location, model: ref }).pipe(
           Effect.tapError((error) => Effect.logError("OpenAI-compatible session creation failed", { error })),
         )
@@ -544,14 +563,20 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         Effect.catch((error) =>
           Effect.gen(function* () {
             yield* Effect.logError("OpenAI-compatible completion failed", { error })
+            const debug =
+              capturedDebug.value ??
+              (body.debug
+                ? {
+                    requested_model: body.model,
+                    location_directory: requestRef(request).directory,
+                    available_models: [],
+                    fallback_models: [],
+                    attempts: [],
+                  }
+                : undefined)
+            const location = locationFailure(error, debug)
+            if (location) return yield* location
             if (!body.debug) return yield* failure(error)
-            const debug: OpenAIDebug = {
-              requested_model: body.model,
-              location_directory: requestRef(request).directory,
-              available_models: [],
-              fallback_models: [],
-              attempts: [],
-            }
             return yield* failureResponse(
               500,
               "OpenCode could not complete the request.",
@@ -563,8 +588,8 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             )
           }),
         ),
-      ),
-    ),
+      )
+    }),
     Effect.catch((error) => failure(error)),
   )
 }
@@ -962,6 +987,30 @@ function finishReason(reason: string | undefined) {
   if (reason === "length") return "length"
   if (reason === "content-filter") return "content_filter"
   return "stop"
+}
+
+function locationFailure(error: unknown, debug?: OpenAIDebug) {
+  if (error instanceof FileSystem.DirectoryNotFoundError)
+    return failureResponse(
+      404,
+      `Location not found: ${error.directory}`,
+      "location",
+      "location_not_found",
+      undefined,
+      undefined,
+      debug,
+    )
+  if (error instanceof FileSystem.DirectoryAccessDeniedError)
+    return failureResponse(
+      403,
+      `Access denied to directory: ${error.directory}`,
+      "location",
+      "access_denied",
+      undefined,
+      undefined,
+      debug,
+    )
+  return undefined
 }
 
 function failure(error: unknown) {

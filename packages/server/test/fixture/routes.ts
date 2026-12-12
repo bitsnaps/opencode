@@ -8,8 +8,9 @@ import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import type { ServerOptions } from "../../src/options"
 import { createRoutes } from "../../src/routes"
 
-// The server never waits for a Location's plugins to load. A test that sets up a Location does, so it can
-// exercise plugin-provided entries without polling.
+// The server never waits for a Location's plugins to load, except the OpenAI-compatible routes, which await
+// activation before reading the model catalog (their clients cannot wait or subscribe). A test that sets up a
+// Location does, so it can exercise plugin-provided entries without polling.
 export const pluginsLoaded = (context: Context.Context<LocationServiceMap.Service>, directory: string) =>
   Plugin.awaitActivation.pipe(
     Effect.provide(
