@@ -405,11 +405,18 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               textVerbosity: body.verbosity ?? undefined,
               serviceTier: body.service_tier ?? undefined,
               responseFormat: body.response_format ?? undefined,
-              tools: functions.map((tool) => ({
-                name: tool.name,
-                description: tool.description ?? "",
-                inputSchema: tool.parameters ?? { type: "object", properties: {} },
-              })),
+              // Omit tools metadata when the client supplied none: the runner then keeps the
+              // session agent's own tools, matching a native CLI session. Sending an empty
+              // list instead strips tools upstream, which free-model gateways refuse.
+              ...(body.tools === undefined && body.functions === undefined
+                ? {}
+                : {
+                    tools: functions.map((tool) => ({
+                      name: tool.name,
+                      description: tool.description ?? "",
+                      inputSchema: tool.parameters ?? { type: "object", properties: {} },
+                    })),
+                  }),
               toolChoice,
             },
           },

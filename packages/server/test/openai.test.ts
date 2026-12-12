@@ -57,7 +57,6 @@ it.live("ignores future Chat Completions fields by default", () =>
       response_format: { type: "json_object" },
     })
     expect(response.status).toBe(200)
-    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
     expect(fixture.requests.at(-1)).toMatchObject({ response_format: { type: "json_object" } })
 
     const emptyTools = yield* fixture.request({
@@ -312,7 +311,9 @@ it.live("returns a non-streaming completion from a fresh OpenCode session", () =
         expect.objectContaining({ role: "user", content: expect.stringContaining("Latest question") }),
       ]),
     })
-    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
+    // No client tools supplied: the upstream request carries the session agent's tools,
+    // like a native CLI session, instead of an empty tools list.
+    expect(history).toMatchObject({ tools: expect.arrayContaining([expect.any(Object)]) })
   }),
   15_000,
 )
@@ -597,12 +598,24 @@ const completionFixture = (loaded = true) =>
             },
           },
         )
+      // Only the client-supplied `lookup` tool triggers a tool call; agent tools sent on
+      // plain requests must fall through to the normal reply.
       const hasTools =
         typeof requestBody === "object" &&
         requestBody !== null &&
         "tools" in requestBody &&
         Array.isArray(requestBody.tools) &&
-        requestBody.tools.length > 0
+        requestBody.tools.some((tool: unknown) => {
+          if (typeof tool !== "object" || tool === null) return false
+          if (
+            "function" in tool &&
+            typeof tool.function === "object" &&
+            tool.function !== null &&
+            "name" in tool.function
+          )
+            return tool.function.name === "lookup"
+          return "name" in tool ? tool.name === "lookup" : false
+        })
       if (hasTools) {
         return new Response(
           [
