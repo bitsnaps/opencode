@@ -320,7 +320,9 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               attempts: [] as Array<OpenAIDebugAttempt>,
             }
           : undefined
-        const session = yield* sessions.create({ location, model: ref })
+        const session = yield* sessions.create({ location, model: ref }).pipe(
+          Effect.tapError((error) => Effect.logError("OpenAI-compatible session creation failed", { error })),
+        )
         debug?.attempts.push({ model: modelName(selected), session_id: session.id, outcome: "running" })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
         const outputFormat =
@@ -405,11 +407,16 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
                 key: InstructionEntry.Key.make("openai-instructions"),
                 value: instructionValue,
               })
-            yield* sessions.prompt({ ...promptInput, sessionID: fallback.id })
+            yield* sessions.prompt({ ...promptInput, sessionID: fallback.id }).pipe(
+              Effect.tapError((error) => Effect.logError("OpenAI-compatible fallback prompt admission failed", { error })),
+            )
             return fallback.id
           }).pipe(Effect.provideContext(locationContext))
         const pull = yield* Stream.toPull(bus.subscribe(terminalEvents)).pipe(Effect.provideContext(locationContext))
-        yield* sessions.prompt({ ...promptInput, sessionID: session.id }).pipe(Effect.provideContext(locationContext))
+        yield* sessions.prompt({ ...promptInput, sessionID: session.id }).pipe(
+          Effect.provideContext(locationContext),
+          Effect.tapError((error) => Effect.logError("OpenAI-compatible prompt admission failed", { error })),
+        )
         const id = `chatcmpl-${crypto.randomUUID()}`
         const created = Math.floor((yield* Clock.currentTimeMillis) / 1000)
         if (body.stream) {
@@ -533,7 +540,30 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             ...(debug ? { debug } : {}),
           })
         }
-      }),
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            yield* Effect.logError("OpenAI-compatible completion failed", { error })
+            if (!body.debug) return yield* failure(error)
+            const debug: OpenAIDebug = {
+              requested_model: body.model,
+              location_directory: requestRef(request).directory,
+              available_models: [],
+              fallback_models: [],
+              attempts: [],
+            }
+            return yield* failureResponse(
+              500,
+              "OpenCode could not complete the request.",
+              null,
+              "upstream_error",
+              "server_error",
+              undefined,
+              debug,
+            )
+          }),
+        ),
+      ),
     ),
     Effect.catch((error) => failure(error)),
   )
