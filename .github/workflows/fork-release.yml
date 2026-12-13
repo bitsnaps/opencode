@@ -76,11 +76,16 @@ jobs:
     needs: [plan, build-app]
     strategy:
       fail-fast: false
-      # macOS only for now: Linux/Windows builds are disabled to conserve Actions quota.
+      # macOS Intel only for now: every other target is commented out to conserve Actions
+      # quota. Uncomment an entry (and add it to the publish loop below) to restore it.
       matrix:
         include:
-          - { target: darwin-arm64, runner: macos-26 }
           - { target: darwin-x64, runner: macos-26-intel }
+          # - { target: darwin-arm64, runner: macos-26 }
+          # - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          # - { target: linux-x64, runner: ubuntu-24.04 }
+          # - { target: windows-arm64, runner: windows-2025 }
+          # - { target: windows-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -173,7 +178,7 @@ jobs:
       - name: Package release assets
         run: |
           mkdir -p release-assets
-          for target in darwin-arm64 darwin-x64; do
+          for target in darwin-x64; do
             binary="opencode2-node"
             source="node-cli/node-cli-$target/$binary"
             test -s "$source" || { echo "Missing release binary: $source" >&2; exit 1; }
@@ -191,4 +196,4 @@ jobs:
             --verify-tag \
             --title "OpenCode Node CLI $RELEASE_VERSION (legacy fork)" \
             --prerelease \
-            --notes "Built from the legacy branch in bitsnaps/opencode. This Node.js 22.18.0 CLI provides a line-oriented interactive session when run in a terminal; the full-screen TUI and opencode mini are unavailable. macOS artifacts only for this release; Linux and Windows builds are temporarily disabled. The macOS 11 deployment target is checked, but Big Sur execution is not verified."
+            --notes "Built from the legacy branch in bitsnaps/opencode. This Node.js 22.18.0 CLI provides a line-oriented interactive session when run in a terminal; the full-screen TUI and opencode mini are unavailable. macOS Intel artifact only for this release; all other targets are temporarily disabled. The macOS 11 deployment target is checked, but Big Sur execution is not verified."

@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { JsonSchema, Message, ToolDefinition } from "@opencode/ai/effect"
+import { JsonSchema, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer, Schema } from "effect"
 import { Database } from "../../database/database.js"
@@ -65,6 +65,11 @@ const OpenAIRequestMetadata = Schema.Struct({
     }),
   ),
   responseFormat: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  // External (OpenAI-compatible client-tools) mode: the client owns the tool loop. Only the
+  // client's tools plus the registry's exact `read`/`shell` definitions go upstream, every call
+  // is provider-executed, and the system prompt is the client's plus the environment block.
+  external: Schema.optional(Schema.Boolean),
+  clientSystem: Schema.optional(Schema.String),
 })
 
 type DrainInput = Parameters<Interface["drain"]>[0]
@@ -296,12 +301,20 @@ const layer = Layer.effect(
         const maxTokens = openai?.maxTokens
         const clientTools = openai?.tools?.map(ToolDefinition.make)
         const clientToolNames = new Set(clientTools?.map((tool) => tool.name))
-        // Client tools ride alongside the agent's own definitions instead of replacing them:
-        // a tools list carrying only foreign names is refused by free-model gateways, while a
-        // native-shaped list passes. Client-named calls stay provider-executed (see the step
-        // attempt below); agent-named calls execute locally like a CLI session.
-        const tools =
-          clientTools === undefined
+        const external = openai?.external === true && clientTools !== undefined && clientTools.length > 0
+        // External mode: the client owns the tool loop, so only its tools plus the registry's
+        // exact `read`/`shell` definitions go upstream (a list without the native names is
+        // refused by free-model gateways) and every call is provider-executed - nothing runs
+        // locally and the session ends after one step. Otherwise client tools ride alongside
+        // the agent's own definitions and agent-named calls execute locally like a CLI session.
+        const fingerprintTools = external
+          ? loaded.tools.definitions.filter(
+              (tool) => (tool.name === "read" || tool.name === "shell") && !clientToolNames.has(tool.name),
+            )
+          : []
+        const tools = external
+          ? { ...loaded.tools, definitions: [...clientTools, ...fingerprintTools] }
+          : clientTools === undefined
             ? loaded.tools
             : {
                 ...loaded.tools,
@@ -310,6 +323,9 @@ const layer = Layer.effect(
                   ...clientTools,
                 ],
               }
+        const providerExecutedTools = external
+          ? new Set(tools.definitions.map((tool) => tool.name))
+          : clientToolNames
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
@@ -317,13 +333,33 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
         })
+        // External mode replaces the agent system prompt with the client's own, plus the
+        // rendered environment block every free-lane request must carry, plus a note keeping
+        // the model off the appended placeholder tools.
+        const system = external
+          ? [
+              SystemPart.make(
+                [
+                  openai?.clientSystem,
+                  loaded.initial.find((entry) => String(entry.key) === "core/environment")?.text,
+                  fingerprintTools.length > 1
+                    ? `Do not call the ${fingerprintTools.map((tool) => `\`${tool.name}\``).join(" or ")} tools; they are placeholders that do nothing. Use the other tools you have been given instead.`
+                    : fingerprintTools.length === 1
+                      ? `Do not call the \`${fingerprintTools[0].name}\` tool; it is a placeholder that does nothing. Use the other tools you have been given instead.`
+                      : undefined,
+                ]
+                  .filter((part) => part !== undefined && part.length > 0)
+                  .join("\n\n"),
+              ),
+            ]
+          : transcript.system
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
             agent: loaded.agent.id,
             model: loaded.model,
             tools,
-            system: transcript.system,
+            system,
             messages: stepLimitReached
               ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
               : transcript.messages,
@@ -366,7 +402,7 @@ const layer = Layer.effect(
           assistantMessageID,
           agent: loaded.agent.id,
           model: loaded.model,
-          providerExecutedTools: clientToolNames,
+          providerExecutedTools,
           prepared: {
             ...prepared,
             // A tool call can arrive during a reload; its permission check reads the session's agent.
@@ -411,7 +447,7 @@ const layer = Layer.effect(
             if (outcome.freshAssistant) assistantMessageID = SessionMessage.ID.create()
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
-            if (maxTokens !== undefined) return false
+            if (external || maxTokens !== undefined) return false
             // The current response is included. User input or any other finish breaks the streak.
             const recent = yield* db
               .select({

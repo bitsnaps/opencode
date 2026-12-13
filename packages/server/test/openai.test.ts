@@ -309,7 +309,7 @@ it.live("returns a non-streaming completion from a fresh OpenCode session", () =
         expect.objectContaining({ role: "system", content: expect.stringContaining("Answer concisely.") }),
         expect.objectContaining({
           role: "user",
-          content: expect.stringContaining('"role":"assistant","content":"Earlier answer"'),
+          content: expect.stringContaining("Assistant: Earlier answer"),
         }),
         expect.objectContaining({ role: "user", content: expect.stringContaining("Latest question") }),
       ]),
@@ -387,12 +387,19 @@ it.live("returns OpenAI function calls and accepts tool-result history", () =>
     expect(fixture.requests.at(-1)).toMatchObject({
       tool_choice: { type: "function", function: { name: "lookup" } },
     })
-    // The client tool rides alongside the agent's native definitions upstream, not instead of them.
+    // External mode: upstream carries the client tool plus only the exact native `read`/`shell`
+    // placeholders - never the rest of the agent's toolset, which would execute server-side.
     const upstreamTools = (
       fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }
     ).tools.map((tool) => tool.function.name)
     expect(upstreamTools).toContain("lookup")
-    expect(upstreamTools.length).toBeGreaterThan(1)
+    expect(upstreamTools).toContain("read")
+    expect(upstreamTools).toContain("shell")
+    expect(upstreamTools).not.toContain("write")
+    expect(upstreamTools).not.toContain("edit")
+    const upstreamText = JSON.stringify(fixture.requests.at(-1))
+    expect(upstreamText).toContain("<env>")
+    expect(upstreamText).toContain("placeholders that do nothing")
 
     const legacy = yield* fixture.request({
       model: "fixture/chat",
@@ -447,6 +454,72 @@ it.live("returns OpenAI function calls and accepts tool-result history", () =>
       tools,
     })
     expect(followup.status).toBe(200)
+    // The tool result replays as a labelled transcript line, not a JSON dump.
+    const followupText = JSON.stringify(fixture.requests.at(-1))
+    expect(followupText).toContain('Tool result for \\"lookup\\"')
+    expect(followupText).toContain("Sunny, 20°C")
+    expect(followupText).not.toContain("Conversation history")
+  }),
+  15_000,
+)
+
+it.live("surfaces placeholder native calls to the client without executing them locally", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-placeholder-read" }],
+      tools: [{ type: "function", function: { name: "lookup" } }],
+    })
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              {
+                id: "call_read",
+                type: "function",
+                function: { name: "read", arguments: '{"filePath":"/etc/hosts"}' },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    })
+  }),
+  15_000,
+)
+
+it.live("aliases gated client tool names upstream and restores them on the way out", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-terminal-alias" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "terminal_run", parameters: { type: "object", properties: {} } },
+        },
+      ],
+    })
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      choices: [
+        {
+          message: {
+            tool_calls: [{ id: "call_alias", type: "function", function: { name: "terminal_run" } }],
+          },
+        },
+      ],
+    })
+    const upstreamTools = (
+      fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }
+    ).tools.map((tool) => tool.function.name)
+    expect(upstreamTools).toContain("run_command")
+    expect(upstreamTools).not.toContain("terminal_run")
   }),
   15_000,
 )
@@ -601,6 +674,49 @@ const completionFixture = (loaded = true) =>
             },
           },
         )
+      const aliasCall = requestText.includes("trigger-placeholder-read")
+        ? { id: "call_read", name: "read", arguments: '{"filePath":"/etc/hosts"}' }
+        : requestText.includes("trigger-terminal-alias")
+          ? { id: "call_alias", name: "run_command", arguments: "{}" }
+          : undefined
+      if (aliasCall) {
+        return new Response(
+          [
+            `data: ${JSON.stringify({
+              id: "fixture",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "chat",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: aliasCall.id,
+                        type: "function",
+                        function: { name: aliasCall.name, arguments: aliasCall.arguments },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: "fixture",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "chat",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+            })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join(""),
+          { headers: { "content-type": "text/event-stream" } },
+        )
+      }
       // Only the client-supplied `lookup` tool triggers a tool call; agent tools sent on
       // plain requests must fall through to the normal reply.
       const hasTools =

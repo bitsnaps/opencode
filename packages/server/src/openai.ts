@@ -320,6 +320,38 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           return yield* failureResponse(400, "Assistant messages must include text content or tool calls.")
         const functions = body.tools === undefined ? body.functions ?? [] : (body.tools ?? []).map((tool) => tool.function)
         const legacyFunctions = body.tools == null && body.functions != null
+        // External mode: the client owns the tool loop, so the runner sends only the client's
+        // tools (concealed below) plus the registry's exact native `read`/`shell` definitions,
+        // provider-executes every call, and uses the client's system prompt. No client tools
+        // keeps the native CLI-shaped session unchanged.
+        const external = functions.length > 0
+        const sentFunctions: Array<(typeof functions)[number]> = []
+        const restoreNames = new Map<string, string>()
+        const sentByOriginal = new Map<string, string>()
+        const taken = new Set<string>()
+        let duplicateTool: string | undefined
+        for (const tool of functions) {
+          if (sentByOriginal.has(tool.name)) {
+            duplicateTool = tool.name
+            continue
+          }
+          let sent = tool.name
+          // Names the free gateway refuses get an alias upstream; the original spelling is
+          // restored on every surfaced call. A client `read`/`shell` likewise travels under an
+          // alias so the runner can append the exact native definitions under those names.
+          if (/terminal/i.test(sent) || sent === "read" || sent === "shell") {
+            const base = /terminal/i.test(sent) ? "run_command" : `${sent}_client`
+            sent = base
+            for (let i = 2; taken.has(sent); i++) sent = `${base}${i}`
+          }
+          if (taken.has(sent)) continue
+          taken.add(sent)
+          sentByOriginal.set(tool.name, sent)
+          if (sent !== tool.name) restoreNames.set(sent, tool.name)
+          sentFunctions.push(sent === tool.name ? tool : { ...tool, name: sent })
+        }
+        if (duplicateTool)
+          return yield* failureResponse(400, `Duplicate tool name "${duplicateTool}".`, "tools", "invalid_value")
         const requestedTool =
           body.tool_choice ??
           (body.function_call == null
@@ -328,7 +360,9 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               ? body.function_call
               : { type: "function" as const, function: { name: body.function_call.name } })
         const ref = { id: selected.id, providerID: selected.providerID }
-        const fallbacks = freeFallbackModels(available, selected)
+        // External requests are single-attempt: silently switching models mid-conversation
+        // breaks the client's tool loop, and quota failures must fail fast, never storm.
+        const fallbacks = external ? [] : freeFallbackModels(available, selected)
         const debug = body.debug
           ? {
               requested_model: body.model,
@@ -368,34 +402,79 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           })
         }
         const conversation = body.messages.filter((message) => message.role !== "system" && message.role !== "developer")
+        // History renders as a readable transcript with tool calls and results labelled by the
+        // names actually sent upstream, so follow-up requests read like a native tool session
+        // instead of a JSON dump the model has to parse out of a user message.
+        const sentByCallID = new Map<string, string>()
+        const rendered = conversation
+          .map((message) => {
+            if (message.role === "user") return `User: ${message.content == null ? "" : contentText(message.content)}`
+            if (message.role === "assistant") {
+              const calls = [
+                ...(message.tool_calls ?? []).map((call) => {
+                  const sent = sentByOriginal.get(call.function.name) ?? call.function.name
+                  sentByCallID.set(call.id, sent)
+                  return `Assistant called tool "${sent}" with arguments: ${call.function.arguments}`
+                }),
+                ...(message.function_call
+                  ? [
+                      `Assistant called tool "${sentByOriginal.get(message.function_call.name) ?? message.function_call.name}" with arguments: ${message.function_call.arguments}`,
+                    ]
+                  : []),
+              ]
+              return [
+                `Assistant: ${message.content == null ? "" : contentText(message.content)}`.trimEnd(),
+                ...calls,
+              ]
+                .filter((line) => line.length > 0)
+                .join("\n")
+            }
+            const name =
+              message.role === "tool"
+                ? (sentByCallID.get(message.tool_call_id ?? "") ?? "unknown tool")
+                : message.name
+            return `Tool result for "${name}":\n${message.content == null ? "" : contentText(message.content)}`
+          })
+          .join("\n\n")
         const prompt =
           conversation.length > 1
-            ? `Conversation history, in original role order (JSON-encoded):\n${JSON.stringify(conversation.slice(0, -1))}\n\nRespond to the latest message:\n${JSON.stringify(latest)}`
+            ? `${rendered}\n\nRespond to the latest message above.`
             : latest.role === "user"
               ? contentText(latest.content)
-              : JSON.stringify(latest)
+              : rendered
         const requestedChoice =
           requestedTool == null
             ? undefined
             : typeof requestedTool === "string"
               ? { type: requestedTool as "none" | "auto" | "required" }
-              : { type: "tool" as const, name: requestedTool.function.name }
+              : { type: "tool" as const, name: sentByOriginal.get(requestedTool.function.name) ?? requestedTool.function.name }
+        // tool_choice "none" is refused by free-model gateways upstream, and reasoning effort
+        // "auto" is rejected on the chat lane; drop both in external mode.
+        const normalizedChoice =
+          external && requestedChoice?.type === "none" ? undefined : requestedChoice
         const toolChoice =
-          requestedChoice || (body.parallel_tool_calls === false && functions.length > 0)
+          normalizedChoice || (body.parallel_tool_calls === false && functions.length > 0)
             ? {
-                ...(requestedChoice ?? { type: "auto" as const }),
+                ...(normalizedChoice ?? { type: "auto" as const }),
                 ...(body.parallel_tool_calls === false && functions.length > 0
                   ? { disableParallelToolUse: true }
                   : {}),
               }
             : undefined
-        const toolNames = new Set(functions.map((tool) => tool.name))
+        // Names that may surface to the client: the concealed client tools plus, in external
+        // mode, the appended native placeholders (runner appends whichever are missing).
+        const toolNames = new Set([
+          ...sentFunctions.map((tool) => tool.name),
+          ...(external ? ["read", "shell"].filter((name) => !taken.has(name)) : []),
+        ])
+        const reasoningEffort = body.reasoning_effort ?? body.reasoning?.effort ?? undefined
         const promptInput = {
           text: prompt,
           metadata: {
             openaiCompatible: {
               maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
-              reasoningEffort: body.reasoning_effort ?? body.reasoning?.effort ?? undefined,
+              reasoningEffort:
+                external && reasoningEffort?.trim().toLowerCase() === "auto" ? undefined : reasoningEffort,
               temperature: body.temperature ?? undefined,
               topP: body.top_p ?? undefined,
               frequencyPenalty: body.frequency_penalty ?? undefined,
@@ -407,17 +486,20 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               responseFormat: body.response_format ?? undefined,
               // Omit tools metadata when the client supplied none: the runner then keeps the
               // session agent's own tools, matching a native CLI session. When tools are
-              // supplied the runner merges them alongside the agent's definitions, for the
-              // same reason: a tools list without the native names is refused upstream.
+              // supplied, external mode sends only the concealed client tools (the runner
+              // appends the exact native `read`/`shell` definitions and replaces the system
+              // prompt with the client's plus the environment block).
               ...(body.tools === undefined && body.functions === undefined
                 ? {}
                 : {
-                    tools: functions.map((tool) => ({
+                    tools: sentFunctions.map((tool) => ({
                       name: tool.name,
                       description: tool.description ?? "",
                       inputSchema: tool.parameters ?? { type: "object", properties: {} },
                     })),
                   }),
+              ...(external ? { external: true } : {}),
+              ...(external && instructionValue ? { clientSystem: instructionValue } : {}),
               toolChoice,
             },
           },
@@ -476,6 +558,9 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             nextAttempt,
             calls: yield* Ref.make<Array<FunctionCall>>([]),
             toolNames,
+            nameRestore: restoreNames,
+            external,
+            overloadRetries: yield* Ref.make(0),
             legacyFunctions,
             includeUsage: body.stream_options?.include_usage === true,
             callNames: yield* Ref.make<ReadonlyMap<string, string>>(new Map()),
@@ -485,8 +570,9 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         let currentSessionID = session.id
         let currentModel = selected
         let remaining = fallbacks
+        let overloadRetries = 0
         while (true) {
-          const result = yield* collect(pull, currentSessionID, toolNames).pipe(
+          const result = yield* collect(pull, currentSessionID, toolNames, restoreNames).pipe(
             Effect.provideContext(locationContext),
             Effect.onInterrupt(() =>
               sessions.interrupt(currentSessionID).pipe(Effect.provideContext(locationContext), Effect.asVoid),
@@ -509,6 +595,25 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               attempt.outcome = "failed"
               attempt.error = { type: error.type, status: error.status, message: error.message }
             }
+          }
+          // Transient overload is not quota: retry the same model with backoff, bounded.
+          if (
+            error &&
+            external &&
+            /overloaded/i.test(error.message) &&
+            result.value.text.length === 0 &&
+            result.value.calls.length === 0 &&
+            overloadRetries < 8
+          ) {
+            overloadRetries++
+            yield* Effect.sleep(`${Math.min(500 * overloadRetries, 4_000)} millis`)
+            currentSessionID = yield* startFallback(currentModel)
+            debug?.attempts.push({
+              model: modelName(currentModel),
+              session_id: currentSessionID,
+              outcome: "running",
+            })
+            continue
           }
           if (
             error &&
@@ -667,6 +772,9 @@ function streamResponse<R>(input: {
   nextAttempt: Ref.Ref<{ model: Model.Info; sessionID: Session.ID; fallbacks: ReadonlyArray<Model.Info> } | undefined>
   calls: Ref.Ref<Array<FunctionCall>>
   toolNames: ReadonlySet<string>
+  nameRestore: ReadonlyMap<string, string>
+  external: boolean
+  overloadRetries: Ref.Ref<number>
   legacyFunctions: boolean
   includeUsage: boolean
   callNames: Ref.Ref<ReadonlyMap<string, string>>
@@ -723,12 +831,12 @@ function streamResponse<R>(input: {
             return ""
           }
           if (event.type === SessionEvent.Tool.Called.type) {
-            const name = (yield* Ref.get(input.callNames)).get(event.data.id)
-            if (!event.data.executed || !name || !input.toolNames.has(name)) return ""
+            const sent = (yield* Ref.get(input.callNames)).get(event.data.id)
+            if (!event.data.executed || !sent || !input.toolNames.has(sent)) return ""
             yield* Ref.set(input.outputSent, true)
             const call = {
               id: event.data.id,
-              name,
+              name: input.nameRestore.get(sent) ?? sent,
               arguments: JSON.stringify(event.data.input),
             }
             const calls = yield* Ref.get(input.calls)
@@ -772,6 +880,38 @@ function streamResponse<R>(input: {
               (input.includeUsage ? encodeUsage(model, usage) : "") +
               "data: [DONE]\n\n"
             )
+          }
+          if (
+            event.type === SessionEvent.Execution.Failed.type &&
+            input.external &&
+            /overloaded/i.test(event.data.error.message) &&
+            !(yield* Ref.get(input.outputSent)) &&
+            (yield* Ref.get(input.overloadRetries)) < 8
+          ) {
+            const attempt = input.debug?.attempts.at(-1)
+            if (attempt) {
+              attempt.outcome = "failed"
+              attempt.error = {
+                type: event.data.error.type,
+                status: event.data.error.status,
+                message: event.data.error.message,
+              }
+            }
+            const retries = yield* Ref.updateAndGet(input.overloadRetries, (count) => count + 1)
+            yield* Effect.sleep(`${Math.min(500 * retries, 4_000)} millis`)
+            const retrySessionID = yield* input.startFallback(model)
+            yield* Ref.set(input.activeSessionID, retrySessionID)
+            input.debug?.attempts.push({
+              model: modelName(model),
+              session_id: retrySessionID,
+              outcome: "running",
+            })
+            yield* Ref.set(input.finish, undefined)
+            yield* Ref.set(input.tokens, emptyUsage())
+            yield* Ref.set(input.calls, [])
+            yield* Ref.set(input.callNames, new Map())
+            yield* Ref.set(input.nextAttempt, { model, sessionID: retrySessionID, fallbacks })
+            return ""
           }
           if (
             event.type === SessionEvent.Execution.Failed.type &&
@@ -884,7 +1024,12 @@ function streamResponse<R>(input: {
   })
 }
 
-function collect(pull: EventPull, sessionID: Session.ID, toolNames: ReadonlySet<string>) {
+function collect(
+  pull: EventPull,
+  sessionID: Session.ID,
+  toolNames: ReadonlySet<string>,
+  restoreNames: ReadonlyMap<string, string>,
+) {
   return Stream.runFold(
     Stream.fromPull(Effect.succeed(pull)).pipe(
       Stream.filter((event) => event.data.sessionID === sessionID),
@@ -919,7 +1064,7 @@ function collect(pull: EventPull, sessionID: Session.ID, toolNames: ReadonlySet<
                 ...state.calls,
                 {
                   id: event.data.id,
-                  name,
+                  name: restoreNames.get(name) ?? name,
                   arguments: JSON.stringify(event.data.input),
                 },
               ]
