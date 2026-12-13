@@ -7,8 +7,17 @@ import type { Sender, Tls } from "./client-tls.js"
 const agents = new Map<string, Agent>()
 
 export function sender(tls: Tls): Sender | undefined {
-  const id = JSON.stringify([tls.cert, tls.key, tls.passphrase])
-  const agent = agents.get(id) ?? new Agent({ connect: { cert: tls.cert, key: tls.key, passphrase: tls.passphrase } })
+  const id = JSON.stringify([tls.cert, tls.key, tls.passphrase, tls.ciphers])
+  const agent =
+    agents.get(id) ??
+    new Agent({
+      connect: {
+        ...(tls.cert !== undefined ? { cert: tls.cert } : {}),
+        ...(tls.key !== undefined ? { key: tls.key } : {}),
+        ...(tls.passphrase !== undefined ? { passphrase: tls.passphrase } : {}),
+        ...(tls.ciphers !== undefined ? { ciphers: tls.ciphers } : {}),
+      },
+    })
   agents.set(id, agent)
   // SAFETY: undici's fetch implements the WHATWG fetch contract that FetchHttpClient and the AI SDK call.
   return { fetch: fetch as unknown as typeof globalThis.fetch, init: { dispatcher: agent } }
