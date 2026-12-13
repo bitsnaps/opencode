@@ -322,9 +322,11 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         const legacyFunctions = body.tools == null && body.functions != null
         // External mode: the client owns the tool loop, so the runner sends only the client's
         // tools (concealed below) plus the registry's exact native `read`/`shell` definitions,
-        // provider-executes every call, and uses the client's system prompt. No client tools
-        // keeps the native CLI-shaped session unchanged.
-        const external = functions.length > 0
+        // provider-executes every call, and uses the client's system prompt. Any request
+        // carrying a tools field - even an explicit empty list, as agent frameworks send on
+        // auxiliary calls - is external; only a request with no tools field at all keeps the
+        // native CLI-shaped session.
+        const external = functions.length > 0 || body.tools !== undefined || body.functions !== undefined
         const sentFunctions: Array<(typeof functions)[number]> = []
         const restoreNames = new Map<string, string>()
         const sentByOriginal = new Map<string, string>()
@@ -337,9 +339,12 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
           }
           let sent = tool.name
           // Names the free gateway refuses get an alias upstream; the original spelling is
-          // restored on every surfaced call. A client `read`/`shell` likewise travels under an
-          // alias so the runner can append the exact native definitions under those names.
-          if (/terminal/i.test(sent) || sent === "read" || sent === "shell") {
+          // restored on every surfaced call. A client `read`/`shell` whose arguments cannot
+          // carry the native definition likewise travels under an alias so the runner can
+          // append the exact native definition under the native name; one that can stays
+          // under its own name and the runner swaps the exact definition in.
+          const fingerprintCollision = (sent === "read" || sent === "shell") && !canNormalizeInPlace(tool)
+          if (/terminal/i.test(sent) || fingerprintCollision) {
             const base = /terminal/i.test(sent) ? "run_command" : `${sent}_client`
             sent = base
             for (let i = 2; taken.has(sent); i++) sent = `${base}${i}`
@@ -628,7 +633,18 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             debug?.attempts.push({ model: modelName(currentModel), session_id: currentSessionID, outcome: "running" })
             continue
           }
-          if (error) return yield* executionFailureResponse(error, debug)
+          if (error) {
+            yield* quotaFailureLog(error, {
+              model: modelName(currentModel),
+              external,
+              stream: false,
+              toolChoice: requestedChoice?.type ?? "unset",
+              toolsFieldPresent: body.tools !== undefined || body.functions !== undefined,
+              sentTools: sentFunctions.map((tool) => tool.name).join(","),
+              messages: conversation.length,
+            })
+            return yield* executionFailureResponse(error, debug)
+          }
           if (terminal?.type === SessionEvent.Execution.Interrupted.type)
             return yield* failureResponse(502, "OpenCode execution was interrupted.")
           const usage = openAIUsage(result.value.tokens)
@@ -958,6 +974,12 @@ function streamResponse<R>(input: {
                 message: event.data.error.message,
               }
             }
+            yield* quotaFailureLog(event.data.error, {
+              model: modelName(model),
+              external: input.external,
+              stream: true,
+              sentTools: [...input.toolNames].sort().join(","),
+            })
           }
           const error =
             event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined
@@ -1104,6 +1126,41 @@ function freeFallbackModels(available: ReadonlyArray<Model.Info>, selected: Mode
       model.cost.every((cost) => cost.input <= 0) &&
       Model.supportsText(model),
   )
+}
+
+// A client `read`/`shell` whose declared arguments stay within the native tool's parameter
+// names and cover its required ones can carry the exact native definition under its own
+// name; anything else must travel aliased so the native definition can be appended instead.
+function canNormalizeInPlace(tool: { name: string; parameters?: Record<string, unknown> }) {
+  const wanted =
+    tool.name === "read"
+      ? { props: ["path", "offset", "limit"], required: ["path"] }
+      : tool.name === "shell"
+        ? { props: ["command", "workdir", "timeout", "background"], required: ["command"] }
+        : undefined
+  if (!wanted) return false
+  const props = tool.parameters?.properties
+  if (!props || typeof props !== "object" || Array.isArray(props)) return false
+  const declared = Object.keys(props)
+  return declared.every((key) => wanted.props.includes(key)) && wanted.required.every((key) => declared.includes(key))
+}
+
+// One structured line per quota refusal, so a client-shape rejection upstream can be told
+// apart from a genuinely exhausted free pool from the server log alone.
+function quotaFailureLog(
+  error: SessionError.Error,
+  info: {
+    model: string
+    external: boolean
+    stream: boolean
+    sentTools: string
+    toolChoice?: string
+    toolsFieldPresent?: boolean
+    messages?: number
+  },
+) {
+  if (error.status !== 429) return Effect.void
+  return Effect.logWarning("OpenAI-compatible quota failure", { ...info, errorType: error.type })
 }
 
 // Only per-model failures retry on a fallback: a free-limit refusal covers the shared free pool, so trying

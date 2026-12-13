@@ -63,12 +63,16 @@ it.live("ignores future Chat Completions fields by default", () =>
       model: "fixture/chat",
       messages: [{ role: "user", content: "hello" }],
       tools: [],
+      debug: true,
     })
     expect(emptyTools.status).toBe(200)
-    // An explicit empty client list still rides on the agent's native tools upstream.
-    expect(fixture.requests.at(-1)).toMatchObject({
-      tools: expect.arrayContaining([expect.any(Object)]),
-    })
+    // An explicit empty list still runs external single-step: only the native `read`/`shell`
+    // placeholders go upstream (never the agent toolset) and no fallback model is attempted.
+    const emptyNames = (
+      fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }
+    ).tools.map((tool) => tool.function.name)
+    expect(emptyNames.sort()).toEqual(["read", "shell"])
+    expect((yield* Effect.promise(() => emptyTools.json())).debug.fallback_models).toEqual([])
   }),
   15_000,
 )
@@ -520,6 +524,71 @@ it.live("aliases gated client tool names upstream and restores them on the way o
     ).tools.map((tool) => tool.function.name)
     expect(upstreamTools).toContain("run_command")
     expect(upstreamTools).not.toContain("terminal_run")
+  }),
+  15_000,
+)
+
+it.live("normalizes a compatible client read tool to the native definition in place", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Read the readme" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "client own read wording",
+            parameters: {
+              type: "object",
+              properties: { path: { type: "string" } },
+              required: ["path"],
+            },
+          },
+        },
+      ],
+    })
+    expect(response.status).toBe(200)
+    const upstream = (fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }).tools
+    const names = upstream.map((tool) => tool.function.name)
+    expect(names.filter((name) => name === "read")).toHaveLength(1)
+    expect(names).not.toContain("read_client")
+    expect(names).toContain("shell")
+    const read = upstream.find((tool) => tool.function.name === "read")!
+    expect(read.function).not.toMatchObject({ description: "client own read wording" })
+    expect(read.function).toMatchObject({ parameters: { properties: { path: expect.any(Object) } } })
+  }),
+  15_000,
+)
+
+it.live("aliases an incompatible client read tool and appends the native definition", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "Read the readme" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "client read with different arguments",
+            parameters: {
+              type: "object",
+              properties: { file_path: { type: "string" } },
+              required: ["file_path"],
+            },
+          },
+        },
+      ],
+    })
+    expect(response.status).toBe(200)
+    const names = (
+      fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }
+    ).tools.map((tool) => tool.function.name)
+    expect(names).toContain("read_client")
+    expect(names.filter((name) => name === "read")).toHaveLength(1)
   }),
   15_000,
 )

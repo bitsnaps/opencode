@@ -301,19 +301,30 @@ const layer = Layer.effect(
         const maxTokens = openai?.maxTokens
         const clientTools = openai?.tools?.map(ToolDefinition.make)
         const clientToolNames = new Set(clientTools?.map((tool) => tool.name))
-        const external = openai?.external === true && clientTools !== undefined && clientTools.length > 0
+        const external = openai?.external === true && clientTools !== undefined
         // External mode: the client owns the tool loop, so only its tools plus the registry's
         // exact `read`/`shell` definitions go upstream (a list without the native names is
         // refused by free-model gateways) and every call is provider-executed - nothing runs
-        // locally and the session ends after one step. Otherwise client tools ride alongside
-        // the agent's own definitions and agent-named calls execute locally like a CLI session.
+        // locally and the session ends after one step. An empty client list still gets the
+        // placeholders. Otherwise client tools ride alongside the agent's own definitions and
+        // agent-named calls execute locally like a CLI session.
+        const nativeFingerprints = loaded.tools.definitions.filter(
+          (tool) => tool.name === "read" || tool.name === "shell",
+        )
         const fingerprintTools = external
-          ? loaded.tools.definitions.filter(
-              (tool) => (tool.name === "read" || tool.name === "shell") && !clientToolNames.has(tool.name),
-            )
+          ? nativeFingerprints.filter((tool) => !clientToolNames.has(tool.name))
           : []
+        // A client `read`/`shell` that arrived under its native name was cleared to carry
+        // the exact native definition; swap the registry definition in for its own schema.
+        const clientDefinitions = external
+          ? (clientTools ?? []).map((tool) =>
+              tool.name === "read" || tool.name === "shell"
+                ? (nativeFingerprints.find((native) => native.name === tool.name) ?? tool)
+                : tool,
+            )
+          : (clientTools ?? [])
         const tools = external
-          ? { ...loaded.tools, definitions: [...clientTools, ...fingerprintTools] }
+          ? { ...loaded.tools, definitions: [...clientDefinitions, ...fingerprintTools] }
           : clientTools === undefined
             ? loaded.tools
             : {
