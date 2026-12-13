@@ -162,8 +162,11 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
       }
     }
 
-    const https = String(input instanceof Request ? input.url : input).startsWith("https:")
-    const certified = tls && https ? ClientTls.sender(tls) : undefined
+    const url = String(input instanceof Request ? input.url : input)
+    const https = url.startsWith("https:")
+    // A provider-named fetch keeps its own transport; otherwise the Zen cipher pin applies here too.
+    const effective = https ? (isFetch(customFetch) ? tls : ClientTls.zenTls(url, tls)) : undefined
+    const certified = effective ? ClientTls.sender(effective) : undefined
     if (tls && https && !certified) throw new Error("Client certificates aren't supported on this runtime")
     // A followed redirect keeps the TLS options, so it would present the client certificate to another host.
     if (certified) Object.assign(opts, certified.init, { redirect: "error" })

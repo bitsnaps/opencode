@@ -5,4 +5,6 @@ export function sender(_tls: Tls): Sender | undefined {
   return undefined
 }
 
+export { zenTls } from "./client-tls.js"
+
 export * as ClientTls from "./client-tls.workerd.js"
