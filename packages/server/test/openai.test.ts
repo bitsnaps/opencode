@@ -727,6 +727,58 @@ it.live("includes available models in debug output for an unknown model", () =>
   15_000,
 )
 
+it.live("appends native read/shell upstream even when permissions deny them", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture(
+      true,
+      JSON.stringify({
+        permission: { read: "deny", shell: "deny" },
+        providers: {
+          fixture: {
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: "http://provider.test/v1", apiKey: "fixture-key" },
+            models: { chat: {} },
+          },
+        },
+      }),
+    )
+    const response = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: "hello" },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup",
+            description: "Look up a city.",
+            parameters: {
+              type: "object",
+              properties: { city: { type: "string" } },
+              required: ["city"],
+              additionalProperties: false,
+            },
+          },
+        },
+      ],
+      tool_choice: "auto",
+    })
+    expect(response.status).toBe(200)
+    const upstream = fixture.requests.at(-1) as {
+      tools?: Array<{ function?: { name: string }; name?: string }>
+      messages?: Array<{ role: string; content: string }>
+    }
+    const names = (upstream.tools ?? []).map((tool) => tool.function?.name ?? tool.name)
+    expect(names).toContain("lookup")
+    expect(names).toContain("read")
+    expect(names).toContain("shell")
+    expect(upstream.messages?.[0]?.content).toContain("<env>")
+  }),
+  15_000,
+)
+
 it.live("serves a cold first request without a prior plugin wait", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture(false)
@@ -743,7 +795,7 @@ it.live("serves a cold first request without a prior plugin wait", () =>
   15_000,
 )
 
-const completionFixture = (loaded = true) =>
+const completionFixture = (loaded = true, content?: string) =>
   Effect.gen(function* () {
   const tmp = yield* tmpdirScoped("opencode-openai-api-")
   const requests: unknown[] = []
@@ -753,7 +805,7 @@ const completionFixture = (loaded = true) =>
     config: {
       directory: tmp.path,
       project: false,
-      content: JSON.stringify({
+      content: content ?? JSON.stringify({
         providers: {
           fixture: {
             package: "@opencode/ai/providers/openai-compatible",

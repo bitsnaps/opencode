@@ -100,6 +100,13 @@ export interface NormalizedResult extends Tool.Result {
 
 export interface Snapshot {
   readonly definitions: ReadonlyArray<ToolDefinition>
+  /**
+   * The registry's exact `read`/`shell` definitions, regardless of permission or
+   * Code Mode policy filtering above. External (client-owned) sessions append
+   * these upstream: free-tier gateways refuse tool lists without the native
+   * names, even when the caller's own permissions hide them.
+   */
+  readonly fingerprints?: ReadonlyArray<ToolDefinition>
   readonly codeModeCatalog?: CodeModeCatalog.Inventory
   readonly execute: (input: {
     readonly sessionID: SessionSchema.ID
@@ -370,6 +377,10 @@ const layer = Layer.effect(
                 .map(([name]) => data.definitions.get(name)!),
               ...(codemode ? [codemode.definition] : []),
             ],
+            fingerprints: ["read", "shell"].flatMap((name) => {
+              const found = data.definitions.get(name)
+              return found ? [found] : []
+            }),
             execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
               const context: Tool.Context = {
                 sessionID: input.sessionID,

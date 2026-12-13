@@ -1,5 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
+import { tmpdir } from "node:os"
 import { JsonSchema, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer, Schema } from "effect"
@@ -308,9 +309,11 @@ const layer = Layer.effect(
         // locally and the session ends after one step. An empty client list still gets the
         // placeholders. Otherwise client tools ride alongside the agent's own definitions and
         // agent-named calls execute locally like a CLI session.
-        const nativeFingerprints = loaded.tools.definitions.filter(
-          (tool) => tool.name === "read" || tool.name === "shell",
-        )
+        // Unfiltered registry definitions: permission or Code Mode policy filtering of the
+        // snapshot must not starve the append below.
+        const nativeFingerprints =
+          loaded.tools.fingerprints ??
+          loaded.tools.definitions.filter((tool) => tool.name === "read" || tool.name === "shell")
         const fingerprintTools = external
           ? nativeFingerprints.filter((tool) => !clientToolNames.has(tool.name))
           : []
@@ -347,12 +350,24 @@ const layer = Layer.effect(
         // External mode replaces the agent system prompt with the client's own, plus the
         // rendered environment block every free-lane request must carry, plus a note keeping
         // the model off the appended placeholder tools.
+        const environment =
+          loaded.initial.find((entry) => String(entry.key) === "core/environment")?.text ??
+          [
+            "Here is some useful information about the environment you are running in:",
+            "<env>",
+            `  Working directory: ${loaded.session.location.directory}`,
+            `  Workspace root folder: ${loaded.session.location.directory}`,
+            "  Is directory a git repo: no",
+            `  Platform: ${process.platform}`,
+            `  Prefer ${tmpdir()}/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+            "</env>",
+          ].join("\n")
         const system = external
           ? [
               SystemPart.make(
                 [
                   openai?.clientSystem,
-                  loaded.initial.find((entry) => String(entry.key) === "core/environment")?.text,
+                  environment,
                   fingerprintTools.length > 1
                     ? `Do not call the ${fingerprintTools.map((tool) => `\`${tool.name}\``).join(" or ")} tools; they are placeholders that do nothing. Use the other tools you have been given instead.`
                     : fingerprintTools.length === 1
