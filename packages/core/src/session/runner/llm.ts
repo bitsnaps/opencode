@@ -294,10 +294,22 @@ const layer = Layer.effect(
         const requestOptions = Schema.decodeUnknownOption(OpenAIRequestMetadata)(requestMetadata)
         const openai = requestOptions._tag === "Some" ? requestOptions.value : undefined
         const maxTokens = openai?.maxTokens
+        const clientTools = openai?.tools?.map(ToolDefinition.make)
+        const clientToolNames = new Set(clientTools?.map((tool) => tool.name))
+        // Client tools ride alongside the agent's own definitions instead of replacing them:
+        // a tools list carrying only foreign names is refused by free-model gateways, while a
+        // native-shaped list passes. Client-named calls stay provider-executed (see the step
+        // attempt below); agent-named calls execute locally like a CLI session.
         const tools =
-          openai?.tools === undefined
+          clientTools === undefined
             ? loaded.tools
-            : { ...loaded.tools, definitions: openai.tools.map(ToolDefinition.make) }
+            : {
+                ...loaded.tools,
+                definitions: [
+                  ...loaded.tools.definitions.filter((tool) => !clientToolNames.has(tool.name)),
+                  ...clientTools,
+                ],
+              }
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
@@ -354,7 +366,7 @@ const layer = Layer.effect(
           assistantMessageID,
           agent: loaded.agent.id,
           model: loaded.model,
-          providerExecutedTools: openai?.tools !== undefined,
+          providerExecutedTools: clientToolNames,
           prepared: {
             ...prepared,
             // A tool call can arrive during a reload; its permission check reads the session's agent.

@@ -406,8 +406,9 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               serviceTier: body.service_tier ?? undefined,
               responseFormat: body.response_format ?? undefined,
               // Omit tools metadata when the client supplied none: the runner then keeps the
-              // session agent's own tools, matching a native CLI session. Sending an empty
-              // list instead strips tools upstream, which free-model gateways refuse.
+              // session agent's own tools, matching a native CLI session. When tools are
+              // supplied the runner merges them alongside the agent's definitions, for the
+              // same reason: a tools list without the native names is refused upstream.
               ...(body.tools === undefined && body.functions === undefined
                 ? {}
                 : {

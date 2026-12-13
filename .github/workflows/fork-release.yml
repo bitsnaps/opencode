@@ -76,14 +76,11 @@ jobs:
     needs: [plan, build-app]
     strategy:
       fail-fast: false
+      # macOS only for now: Linux/Windows builds are disabled to conserve Actions quota.
       matrix:
         include:
-          - { target: linux-arm64, runner: ubuntu-24.04-arm }
-          - { target: linux-x64, runner: ubuntu-24.04 }
           - { target: darwin-arm64, runner: macos-26 }
           - { target: darwin-x64, runner: macos-26-intel }
-          - { target: windows-arm64, runner: windows-2025 }
-          - { target: windows-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -106,17 +103,6 @@ jobs:
           path: .cache/node-release
       - name: Build Node CLI
         run: bun run build:node --skip-install
-        if: matrix.target != 'windows-arm64'
-        working-directory: packages/cli
-        env:
-          OPENCODE_APP_ARCHIVE: ${{ github.workspace }}/.cache/node-release/opencode-app.archive
-          OPENCODE_CHANNEL: latest
-          OPENCODE_MODELS_SNAPSHOT: ${{ github.workspace }}/.cache/node-release/models-catalog.json
-          OPENCODE_TARGET: ${{ matrix.target }}
-          OPENCODE_VERSION: ${{ needs.plan.outputs.version }}
-      - name: Build Windows ARM64 Node CLI
-        if: matrix.target == 'windows-arm64'
-        run: bun run build:node
         working-directory: packages/cli
         env:
           OPENCODE_APP_ARCHIVE: ${{ github.workspace }}/.cache/node-release/opencode-app.archive
@@ -154,7 +140,6 @@ jobs:
         env:
           OPENCODE_TARGET: ${{ matrix.target }}
       - name: Smoke test Node CLI
-        if: matrix.target != 'windows-arm64'
         timeout-minutes: 5
         working-directory: packages/cli
         run: bun run script/service-smoke.ts --node
@@ -162,7 +147,6 @@ jobs:
         run: |
           target="${OPENCODE_TARGET}"
           binary="opencode2-node"
-          if [[ "$target" == windows-* ]]; then binary="${binary}.exe"; fi
           mkdir -p "release-binary/$target"
           cp "packages/cli/dist/node/cli-node-$target/bin/$binary" "release-binary/$target/$binary"
         env:
@@ -175,24 +159,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  test-ubuntu-2004:
-    needs: [plan, build-node]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download Linux x64 Node CLI
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: node-cli-linux-x64
-          path: node-cli
-      - name: Test on Ubuntu 20.04
-        run: |
-          chmod +x node-cli/opencode2-node
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE/node-cli:/opencode:ro" \
-            ubuntu:20.04 /opencode/opencode2-node --help
-
   publish:
-    needs: [plan, build-node, test-ubuntu-2004]
+    needs: [plan, build-node]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -205,19 +173,11 @@ jobs:
       - name: Package release assets
         run: |
           mkdir -p release-assets
-          for target in linux-arm64 linux-x64 darwin-arm64 darwin-x64 windows-arm64 windows-x64; do
+          for target in darwin-arm64 darwin-x64; do
             binary="opencode2-node"
-            if [[ "$target" == windows-* ]]; then binary="${binary}.exe"; fi
             source="node-cli/node-cli-$target/$binary"
             test -s "$source" || { echo "Missing release binary: $source" >&2; exit 1; }
-            if [[ "$target" == linux-* ]]; then
-              chmod +x "$source"
-              tar --mtime=@0 --owner=0 --group=0 --numeric-owner \
-                -czf "release-assets/opencode2-node-$target.tar.gz" \
-                -C "$(dirname "$source")" "$binary"
-            else
-              (cd "$(dirname "$source")" && zip -X -q "$GITHUB_WORKSPACE/release-assets/opencode2-node-$target.zip" "$binary")
-            fi
+            (cd "$(dirname "$source")" && zip -X -q "$GITHUB_WORKSPACE/release-assets/opencode2-node-$target.zip" "$binary")
           done
           (cd release-assets && sha256sum opencode2-node-* | sort -k2 > SHA256SUMS)
       - name: Publish fork GitHub release
@@ -231,4 +191,4 @@ jobs:
             --verify-tag \
             --title "OpenCode Node CLI $RELEASE_VERSION (legacy fork)" \
             --prerelease \
-            --notes "Built from the legacy branch in bitsnaps/opencode. This Node.js 22.18.0 CLI provides a line-oriented interactive session when run in a terminal; the full-screen TUI and opencode mini are unavailable. Linux, macOS, and Windows artifacts are included. The macOS 11 deployment target is checked, but Big Sur execution is not verified. Ubuntu 20.04 is smoke-tested. Windows 10 execution is not verified."
+            --notes "Built from the legacy branch in bitsnaps/opencode. This Node.js 22.18.0 CLI provides a line-oriented interactive session when run in a terminal; the full-screen TUI and opencode mini are unavailable. macOS artifacts only for this release; Linux and Windows builds are temporarily disabled. The macOS 11 deployment target is checked, but Big Sur execution is not verified."

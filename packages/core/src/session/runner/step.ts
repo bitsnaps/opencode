@@ -50,7 +50,8 @@ interface Input {
   readonly assistantMessageID: SessionMessage.ID
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
-  readonly providerExecutedTools?: boolean
+  /** Tool names the provider executes (OpenAI-compatible client tools); all others run locally. */
+  readonly providerExecutedTools?: ReadonlySet<string>
   readonly prepared: Omit<SessionModelRequest.Prepared, "event">
   /** Set when this attempt runs because an earlier one in the step scheduled a retry. */
   readonly retryAttempt?: number
@@ -141,7 +142,7 @@ export const make = Effect.gen(function* () {
           // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
           if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
           const output =
-            event.type === "tool-call" && input.providerExecutedTools
+            event.type === "tool-call" && input.providerExecutedTools?.has(event.name)
               ? { ...event, providerExecuted: true }
               : event
           yield* publisher.publish(output)

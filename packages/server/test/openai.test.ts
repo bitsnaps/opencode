@@ -65,7 +65,10 @@ it.live("ignores future Chat Completions fields by default", () =>
       tools: [],
     })
     expect(emptyTools.status).toBe(200)
-    expect(fixture.requests.at(-1)).not.toHaveProperty("tools")
+    // An explicit empty client list still rides on the agent's native tools upstream.
+    expect(fixture.requests.at(-1)).toMatchObject({
+      tools: expect.arrayContaining([expect.any(Object)]),
+    })
   }),
   15_000,
 )
@@ -382,14 +385,14 @@ it.live("returns OpenAI function calls and accepts tool-result history", () =>
       ],
     })
     expect(fixture.requests.at(-1)).toMatchObject({
-      tools: [
-        {
-          type: "function",
-          function: { name: "lookup", description: "Look up a city" },
-        },
-      ],
       tool_choice: { type: "function", function: { name: "lookup" } },
     })
+    // The client tool rides alongside the agent's native definitions upstream, not instead of them.
+    const upstreamTools = (
+      fixture.requests.at(-1) as { tools: Array<{ function: { name: string } }> }
+    ).tools.map((tool) => tool.function.name)
+    expect(upstreamTools).toContain("lookup")
+    expect(upstreamTools.length).toBeGreaterThan(1)
 
     const legacy = yield* fixture.request({
       model: "fixture/chat",
