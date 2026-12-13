@@ -209,9 +209,15 @@ const CompletionTimeout = "2 minutes"
 
 export function routes(options: ServerOptions) {
   if (!options.openaiCompatible) return Layer.empty
+  // Zen free-tier quota is accounted per session id: minting a fresh session per
+  // HTTP request burns through it (429 with huge retry-after), while a CLI session
+  // reuses one id for hundreds of steps. External requests therefore reuse one
+  // stable session id per location+model - recreated empty each time so no
+  // history accumulates - and forget it after a quota refusal.
+  const stableSessions = new Map<string, Session.ID>()
   return Layer.merge(
     HttpRouter.add("GET", "/v1/models", (request) => models(request)),
-    HttpRouter.add("POST", "/v1/chat/completions", (request) => completion(request)),
+    HttpRouter.add("POST", "/v1/chat/completions", (request) => completion(request, stableSessions)),
   )
 }
 
@@ -241,7 +247,10 @@ function models(request: HttpServerRequest.HttpServerRequest) {
   )
 }
 
-function completion(request: HttpServerRequest.HttpServerRequest) {
+function completion(
+  request: HttpServerRequest.HttpServerRequest,
+  stableSessions: Map<string, Session.ID>,
+) {
   return authorize(request).pipe(
     Effect.flatMap(() => parseBody(request)),
     Effect.flatMap((body) => {
@@ -364,7 +373,6 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             : typeof body.function_call === "string"
               ? body.function_call
               : { type: "function" as const, function: { name: body.function_call.name } })
-        const ref = { id: selected.id, providerID: selected.providerID }
         // External requests are single-attempt: silently switching models mid-conversation
         // breaks the client's tool loop, and quota failures must fail fast, never storm.
         const fallbacks = external ? [] : freeFallbackModels(available, selected)
@@ -378,9 +386,35 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             }
           : undefined
         capturedDebug.value = debug
-        const session = yield* sessions.create({ location, model: ref }).pipe(
-          Effect.tapError((error) => Effect.logError("OpenAI-compatible session creation failed", { error })),
-        )
+        const stableKey = (model: Model.Info) => `${location.directory}\0${model.providerID}/${model.id}`
+        const forgetStableSession = (model: Model.Info, sessionID: Session.ID) => {
+          if (stableSessions.get(stableKey(model)) === sessionID) stableSessions.delete(stableKey(model))
+        }
+        const createSession = (model: Model.Info) =>
+          Effect.gen(function* () {
+            const modelRef = { id: model.id, providerID: model.providerID }
+            if (!external) return yield* sessions.create({ location, model: modelRef })
+            const key = stableKey(model)
+            let sessionID = stableSessions.get(key)
+            let reuse = false
+            if (sessionID) {
+              // A busy stable session belongs to a concurrent request: leave it alone
+              // and mint a one-off session instead of interrupting it via remove.
+              if ((yield* sessions.active).has(sessionID)) sessionID = undefined
+              else {
+                yield* sessions
+                  .remove(sessionID)
+                  .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+                reuse = true
+              }
+            }
+            sessionID ??= Session.ID.create()
+            if (reuse || !stableSessions.has(key)) stableSessions.set(key, sessionID)
+            return yield* sessions.create({ id: sessionID, location, model: modelRef })
+          }).pipe(
+            Effect.tapError((error) => Effect.logError("OpenAI-compatible session creation failed", { error })),
+          )
+        const session = yield* createSession(selected)
         debug?.attempts.push({ model: modelName(selected), session_id: session.id, outcome: "running" })
         const system = body.messages.filter((message) => message.role === "system" || message.role === "developer")
         const outputFormat =
@@ -511,10 +545,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
         }
         const startFallback = (model: Model.Info) =>
           Effect.gen(function* () {
-            const fallback = yield* sessions.create({
-              location,
-              model: { id: model.id, providerID: model.providerID },
-            })
+            const fallback = yield* createSession(model)
             if (instructionValue)
               yield* instructions.put({
                 sessionID: fallback.id,
@@ -561,6 +592,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
             roleSent,
             outputSent,
             nextAttempt,
+            forgetSession: forgetStableSession,
             calls: yield* Ref.make<Array<FunctionCall>>([]),
             toolNames,
             nameRestore: restoreNames,
@@ -643,6 +675,7 @@ function completion(request: HttpServerRequest.HttpServerRequest) {
               sentTools: sentFunctions.map((tool) => tool.name).join(","),
               messages: conversation.length,
             })
+            if (error.status === 429) forgetStableSession(currentModel, currentSessionID)
             return yield* executionFailureResponse(error, debug)
           }
           if (terminal?.type === SessionEvent.Execution.Interrupted.type)
@@ -778,6 +811,7 @@ function streamResponse<R>(input: {
   fallbacks: ReadonlyArray<Model.Info>
   debug: OpenAIDebug | undefined
   startFallback: (model: Model.Info) => Effect.Effect<Session.ID, unknown, R>
+  forgetSession: (model: Model.Info, sessionID: Session.ID) => void
   sessions: Session.Interface
   completed: Ref.Ref<boolean>
   activeSessionID: Ref.Ref<Session.ID>
@@ -980,6 +1014,7 @@ function streamResponse<R>(input: {
               stream: true,
               sentTools: [...input.toolNames].sort().join(","),
             })
+            if (event.data.error.status === 429) input.forgetSession(model, sessionID)
           }
           const error =
             event.type === SessionEvent.Execution.Failed.type ? openAIExecutionError(event.data.error) : undefined

@@ -166,6 +166,61 @@ it.live("returns a free-model quota failure without trying fallback models", () 
   15_000,
 )
 
+it.live("reuses one stable session across external requests and forgets it after a quota refusal", () =>
+  Effect.gen(function* () {
+    const fixture = yield* completionFixture()
+    const echo = {
+      type: "function",
+      function: {
+        name: "echo",
+        description: "Echo text",
+        parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      },
+    }
+    const first = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "hello" }],
+      tools: [echo],
+      debug: true,
+    })
+    expect(first.status).toBe(200)
+    const firstBody = yield* Effect.promise(() => first.json())
+    const firstSession = firstBody.error?.debug?.attempts?.[0]?.session_id ?? firstBody.debug?.attempts?.[0]?.session_id
+    expect(typeof firstSession).toBe("string")
+
+    const second = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "hello again" }],
+      tools: [echo],
+      debug: true,
+    })
+    expect(second.status).toBe(200)
+    const secondBody = yield* Effect.promise(() => second.json())
+    expect(secondBody.debug?.attempts?.[0]?.session_id).toBe(firstSession)
+
+    const limited = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "trigger-free-usage-limit" }],
+      tools: [echo],
+      debug: true,
+    })
+    expect(limited.status).toBe(429)
+    const limitedBody = yield* Effect.promise(() => limited.json())
+    expect(limitedBody.error.debug.attempts[0].session_id).toBe(firstSession)
+
+    const after = yield* fixture.request({
+      model: "fixture/chat",
+      messages: [{ role: "user", content: "hello once more" }],
+      tools: [echo],
+      debug: true,
+    })
+    expect(after.status).toBe(200)
+    const afterBody = yield* Effect.promise(() => after.json())
+    expect(afterBody.debug?.attempts?.[0]?.session_id).not.toBe(firstSession)
+  }),
+  15_000,
+)
+
 it.live("retries an unavailable model and returns opt-in diagnostics when all free models fail", () =>
   Effect.gen(function* () {
     const fixture = yield* completionFixture()
